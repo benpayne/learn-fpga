@@ -1,9 +1,12 @@
-// RetroKernel - Filesystem (FAT16/FAT32 via fat_io_lib)
+// RetroKernel - Filesystem (FAT16/FAT32 via fat_io_lib + Pico virtual disk)
 
 #include "kernel.h"
 
 // FAT library
 #include "fat_io_lib/fat_filelib.h"
+
+// Pico virtual disk
+#include "pico_disk.h"
 
 typedef int (*fn_diskio_read)(uint32_t sector, uint8_t *buffer, uint32_t sector_count);
 typedef int (*fn_diskio_write)(uint32_t sector, uint8_t *buffer, uint32_t sector_count);
@@ -18,6 +21,15 @@ extern int sd_writesector(uint32_t start_block, uint8_t *buffer, uint32_t sector
 static int fs_mounted = 0;
 static char cwd[MAX_PATH] = "/";
 
+// ---- Path routing helpers ----
+
+// Check if path starts with "/vdisk/"
+static int is_vdisk_path(const char *path) {
+    return path[0] == '/' && path[1] == 'v' && path[2] == 'd' &&
+           path[3] == 'i' && path[4] == 's' && path[5] == 'k' &&
+           path[6] == '/';
+}
+
 int fs_init(void) {
     if (sd_init()) return 0;
 
@@ -31,18 +43,63 @@ int fs_init(void) {
     return 1;
 }
 
-int fs_list_dir(const char *path) {
-    if (!fs_mounted) {
-        con_puts("no filesystem mounted\n");
+// List directory on Pico virtual disk
+static int vdisk_list_dir(const char *path) {
+    if (!pico_disk_available()) {
+        con_set_fg(GPU_BRIGHT_RED);
+        con_puts("vdisk: not connected\n");
         return 0;
     }
 
-    // Build full path
+    pico_dirent_t entries[4];
+    int offset = 0;
+    int files = 0, dirs = 0;
+    uint32_t total_size = 0;
+
+    while (1) {
+        int count = pico_readdir(path, entries, 4, offset);
+        if (count <= 0) break;
+
+        for (int i = 0; i < count; i++) {
+            if (entries[i].flags & PICO_DIR_FLAG_IS_DIR) {
+                con_set_fg(GPU_BRIGHT_CYAN);
+                con_puts(entries[i].name);
+                con_puts("/\n");
+                dirs++;
+            } else {
+                con_set_fg(GPU_WHITE);
+                con_puts(entries[i].name);
+                int len = 0;
+                const char *p = entries[i].name;
+                while (*p++) len++;
+                while (len < 20) { con_putc(' '); len++; }
+                con_set_fg(GPU_LIGHT_GRAY);
+                con_dec(entries[i].size);
+                con_putc('\n');
+                files++;
+                total_size += entries[i].size;
+            }
+        }
+        offset += count;
+    }
+
+    con_set_fg(GPU_LIGHT_GRAY);
+    con_dec(files);
+    con_puts(" file(s), ");
+    con_dec(dirs);
+    con_puts(" dir(s), ");
+    con_dec(total_size);
+    con_puts(" bytes\n");
+
+    return 1;
+}
+
+int fs_list_dir(const char *path) {
+    // Build full path first (needed for both vdisk and SD checks)
     char fullpath[MAX_PATH];
     int fp = 0;
 
     if (path[0] == '.' && (path[1] == '\0' || path[1] == '/')) {
-        // Use cwd
         int i = 0;
         while (cwd[i] && fp < MAX_PATH - 1) fullpath[fp++] = cwd[i++];
     } else if (path[0] == '/') {
@@ -55,6 +112,16 @@ int fs_list_dir(const char *path) {
         while (path[i] && fp < MAX_PATH - 1) fullpath[fp++] = path[i++];
     }
     fullpath[fp] = '\0';
+
+    // Route /vdisk/ paths to Pico virtual disk
+    if (is_vdisk_path(fullpath)) {
+        return vdisk_list_dir(fullpath);
+    }
+
+    if (!fs_mounted) {
+        con_puts("no filesystem mounted\n");
+        return 0;
+    }
 
     // Use fl_opendir/fl_readdir for directory listing with dual output
     FL_DIR dirstat;
@@ -170,10 +237,13 @@ int fs_chdir(const char *path) {
 
 // Returns: 1=created, 0=failed, -1=already exists
 int fs_mkdir(const char *path) {
-    if (!fs_mounted) return 0;
-
     char fullpath[MAX_PATH];
     build_path(fullpath, path);
+
+    // vdisk is read-only
+    if (is_vdisk_path(fullpath)) return 0;
+
+    if (!fs_mounted) return 0;
 
     if (dir_exists(fullpath))
         return -1;  // Already exists
@@ -185,9 +255,31 @@ const char *fs_getcwd(void) {
     return cwd;
 }
 
-int fs_load_file(const char *path, void *dest, uint32_t max_size) {
-    if (!fs_mounted) return -1;
+// Load file from Pico virtual disk
+static int vdisk_load_file(const char *path, void *dest, uint32_t max_size) {
+    if (!pico_disk_available()) return -1;
 
+    int32_t file_size = pico_open(path);
+    if (file_size < 0) return -1;
+
+    uint32_t to_read = (uint32_t)file_size;
+    if (to_read > max_size) to_read = max_size;
+
+    uint32_t offset = 0;
+    uint8_t *dst = (uint8_t *)dest;
+
+    while (offset < to_read) {
+        uint32_t chunk = to_read - offset;
+        int32_t got = pico_read(dst + offset, offset, chunk);
+        if (got <= 0) break;
+        offset += (uint32_t)got;
+    }
+
+    pico_close();
+    return (int)offset;
+}
+
+int fs_load_file(const char *path, void *dest, uint32_t max_size) {
     // Build full path
     char fullpath[MAX_PATH];
     int fp = 0;
@@ -205,6 +297,13 @@ int fs_load_file(const char *path, void *dest, uint32_t max_size) {
     }
     fullpath[fp] = '\0';
 
+    // Route /vdisk/ paths to Pico virtual disk
+    if (is_vdisk_path(fullpath)) {
+        return vdisk_load_file(fullpath, dest, max_size);
+    }
+
+    if (!fs_mounted) return -1;
+
     void *f = fl_fopen(fullpath, "r");
     if (!f) return -1;
 
@@ -214,8 +313,6 @@ int fs_load_file(const char *path, void *dest, uint32_t max_size) {
 }
 
 int fs_save_file(const char *path, const void *data, uint32_t size) {
-    if (!fs_mounted) return -1;
-
     // Build full path
     char fullpath[MAX_PATH];
     int fp = 0;
@@ -231,6 +328,11 @@ int fs_save_file(const char *path, const void *data, uint32_t size) {
     }
     fullpath[fp] = '\0';
 
+    // vdisk is read-only
+    if (is_vdisk_path(fullpath)) return -1;
+
+    if (!fs_mounted) return -1;
+
     void *f = fl_fopen(fullpath, "w");
     if (!f) return -1;
 
@@ -240,18 +342,19 @@ int fs_save_file(const char *path, const void *data, uint32_t size) {
 }
 
 int fs_remove(const char *path) {
-    if (!fs_mounted) return 0;
-
     char fullpath[MAX_PATH];
     build_path(fullpath, path);
+
+    // vdisk is read-only
+    if (is_vdisk_path(fullpath)) return 0;
+
+    if (!fs_mounted) return 0;
 
     return fl_remove(fullpath) == 0 ? 1 : 0;
 }
 
 int fs_copy(const char *src, const char *dst) {
-    if (!fs_mounted) return -1;
-
-    // Load source file into temp buffer
+    // Load source file into temp buffer (supports both SD and vdisk sources)
     uint8_t *buf = (uint8_t *)0x900000;
     int size = fs_load_file(src, buf, 0x500000); // 5MB max
     if (size < 0) return -1;
@@ -261,7 +364,17 @@ int fs_copy(const char *src, const char *dst) {
 }
 
 int fs_file_size(const char *path) {
-    // Quick hack: load file and count bytes
+    // Build full path
+    char fullpath[MAX_PATH];
+    build_path(fullpath, path);
+
+    // vdisk: use pico_stat for efficient size query
+    if (is_vdisk_path(fullpath)) {
+        if (!pico_disk_available()) return -1;
+        return (int)pico_stat(fullpath);
+    }
+
+    // SD card: no efficient stat yet
     // TODO: use fl_fstat or similar
     return -1;
 }

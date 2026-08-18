@@ -1,0 +1,63 @@
+# Makefile.deploy — Push-to-deploy targets for Pico W ROM emulator
+# Usage: make -f Makefile.deploy deploy FILE=hello.bin
+#        make -f Makefile.deploy deploy-fw FILE=monitor.bin
+#
+# Can also be included from other Makefiles:
+#   include Makefile.deploy
+
+# Pico W hostname (edit or override: make deploy PICO_HOST=192.168.1.100)
+PICO_HOST ?= pico-rom.local
+
+# Upload a program file to Pico SD card (/bin/ directory)
+# Available to FPGA via /vdisk/bin/<filename>
+deploy:
+ifndef FILE
+	$(error Usage: make deploy FILE=<filename.bin>)
+endif
+	@echo "Uploading $(FILE) to $(PICO_HOST)..."
+	@curl -sf http://$(PICO_HOST)/upload/file -F "file=@$(FILE)" \
+		&& echo "OK: $(FILE) uploaded to /vdisk/bin/" \
+		|| echo "FAILED: Is Pico connected to WiFi?"
+
+# Upload firmware and trigger FPGA reset+reload
+deploy-fw:
+ifndef FILE
+	$(error Usage: make deploy-fw FILE=<firmware.bin>)
+endif
+	@echo "Uploading firmware $(FILE) to $(PICO_HOST)..."
+	@curl -sf http://$(PICO_HOST)/upload/fw -F "file=@$(FILE)" \
+		&& echo "Firmware uploaded" \
+		|| (echo "FAILED: Upload error" && exit 1)
+	@echo "Resetting FPGA..."
+	@curl -sf http://$(PICO_HOST)/reset -d '{"reload":true}' \
+		-H 'Content-Type: application/json' \
+		&& echo "OK: FPGA rebooting with new firmware" \
+		|| echo "WARNING: Reset request failed"
+
+# Upload firmware only (no reboot)
+upload-fw:
+ifndef FILE
+	$(error Usage: make upload-fw FILE=<firmware.bin>)
+endif
+	@curl -sf http://$(PICO_HOST)/upload/fw -F "file=@$(FILE)" \
+		&& echo "OK: Firmware uploaded (reboot manually)" \
+		|| echo "FAILED: Upload error"
+
+# Reset FPGA (reload current firmware)
+reset:
+	@curl -sf http://$(PICO_HOST)/reset -d '{"reload":true}' \
+		-H 'Content-Type: application/json' \
+		&& echo "OK: FPGA rebooting" \
+		|| echo "FAILED: Is Pico connected?"
+
+# Check Pico status
+status:
+	@curl -sf http://$(PICO_HOST)/status | python3 -m json.tool 2>/dev/null \
+		|| echo "FAILED: Pico not reachable at $(PICO_HOST)"
+
+# List files on Pico SD card
+files:
+	@curl -sf http://$(PICO_HOST)/files | python3 -m json.tool 2>/dev/null \
+		|| echo "FAILED: Pico not reachable at $(PICO_HOST)"
+
+.PHONY: deploy deploy-fw upload-fw reset status files

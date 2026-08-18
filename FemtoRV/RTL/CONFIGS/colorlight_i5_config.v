@@ -18,6 +18,8 @@
 `define NRV_IO_GPU // HDMI display GPU (character + graphics)
 `define NRV_IO_SYNTH // FM synthesis audio
 `define NRV_IO_SDRAM // SDRAM (16MB via muchtoremember controller)
+`define NRV_IO_SPI_LOADER // Mapped IO, SPI slave loader for Pico W ROM emulator
+`define NRV_SHARED_BRAM_SIZE 8192 // 8KB shared BRAM (initial test; bump to 32KB once validated)
 
 /************************* Frequency ********************************************************************************/
 
@@ -35,7 +37,9 @@
 
 //`define NRV_RAM 393216 // bigger config for COLORLIGHT_I5
 //`define NRV_RAM 65536 // default for COLORLIGHT_I5
-`define NRV_RAM 32768 // 32KB BRAM boot ROM (main RAM is SDRAM at 0x800000)
+//`define NRV_RAM 4096
+//`define NRV_RAM 32768 // full size
+`define NRV_RAM 4096 // boot stub (main ROM loaded by Pico into SDRAM)
 
 /************************* Advanced processor configuration *********************************************************/
 

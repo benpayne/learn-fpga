@@ -1,6 +1,6 @@
 ARCH=rv32imafc
 OPTIMIZE=-O3
 ABI=ilp32f
-RAM_SIZE=      32768
+RAM_SIZE=      4096
 DEVICES=
 BOARD=colorlight_i5

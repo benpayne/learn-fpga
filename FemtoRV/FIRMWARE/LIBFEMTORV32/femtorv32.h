@@ -90,6 +90,7 @@ int sd_writesector(uint32_t sector, uint8_t* buffer, uint32_t sector_count); /* 
 #define IO_TIMER             IO_BIT_TO_OFFSET(IO_TIMER_bit)
 #define IO_INT_CONTROLLER    IO_BIT_TO_OFFSET(IO_INT_CONTROLLER_bit)
 #define IO_PS2               IO_BIT_TO_OFFSET(IO_PS2_bit)
+#define IO_SPI_LOADER        IO_BIT_TO_OFFSET(IO_SPI_LOADER_bit)
 #define IO_HW_CONFIG_RAM     IO_BIT_TO_OFFSET(IO_HW_CONFIG_RAM_bit)
 #define IO_HW_CONFIG_DEVICES IO_BIT_TO_OFFSET(IO_HW_CONFIG_DEVICES_bit)
 #define IO_HW_CONFIG_CPUINFO IO_BIT_TO_OFFSET(IO_HW_CONFIG_CPUINFO_bit)

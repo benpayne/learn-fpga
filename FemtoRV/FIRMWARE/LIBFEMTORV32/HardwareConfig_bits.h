@@ -11,6 +11,7 @@
 #define IO_MAX7219_DAT_bit 7
 #define IO_SDCARD_bit 8
 #define IO_BUTTONS_bit 9
+#define IO_SPI_LOADER_bit 9
 #define IO_FGA_CNTL_bit 10
 #define IO_FGA_DAT_bit 11
 #define IO_GPU_bit 10

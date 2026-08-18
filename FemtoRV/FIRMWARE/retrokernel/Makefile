@@ -2,7 +2,8 @@
 include ../makefile.inc
 
 KERNEL_SRCS = os_main.c os_shell.c os_file.c os_loader.c os_syscall.c
-KERNEL_OBJS = $(KERNEL_SRCS:.c=.o)
+PICO_DISK_SRC = $(FIRMWARE_DIR)/LIBFEMTORV32/pico_disk.c
+KERNEL_OBJS = $(KERNEL_SRCS:.c=.o) pico_disk.o
 
 KERNEL_LIBS = $(FIRMWARE_DIR)/CRT/syscalls.o \
 	-L$(RVTOOLCHAIN_LIB_DIR) \
@@ -14,6 +15,9 @@ KERNEL_LIBS = $(FIRMWARE_DIR)/CRT/syscalls.o \
 CFLAGS_EXTRA = -I.
 
 %.o: %.c
+	$(RVGCC) $(RVCFLAGS) $(CFLAGS_EXTRA) -c $< -o $@
+
+pico_disk.o: $(PICO_DISK_SRC)
 	$(RVGCC) $(RVCFLAGS) $(CFLAGS_EXTRA) -c $< -o $@
 
 retrokernel.bin: $(KERNEL_OBJS)

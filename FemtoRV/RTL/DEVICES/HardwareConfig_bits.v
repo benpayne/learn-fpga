@@ -10,6 +10,7 @@ localparam IO_SSD1351_DAT16_bit         = 6;  // W  Oled display data (16 bits)
 localparam IO_MAX7219_DAT_bit           = 7;  // W  led matrix data (16 bits)
 localparam IO_SDCARD_bit                = 8;  // RW write: bit 0: mosi  bit 1: clk   bit 2: csn read: miso
 localparam IO_BUTTONS_bit               = 9;  // R  buttons state
+localparam IO_SPI_LOADER_bit            = 9;  // RW SPI slave loader / Pico ROM emulator status+control
 localparam IO_FGA_CNTL_bit              = 10; // RW write: send command  read: get VSync/HSync/MemBusy/X/Y state (also used as GPU sel)
 localparam IO_FGA_DAT_bit               = 11; // W  write: write pixel data
 localparam IO_GPU_bit                   = 10; // RW GPU registers (reuses FGA bit, mutually exclusive)

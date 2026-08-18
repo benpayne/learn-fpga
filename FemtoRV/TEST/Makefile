@@ -21,12 +21,18 @@ else ifeq ($(MODULE),video_fetch_tb)
 else ifeq ($(MODULE),sdram_burst_tb)
   VERILOG_SOURCES = sdram_burst_wrapper.v ../RTL/SDRAM/muchtoremember_burst.v
   TOPLEVEL := sdram_burst_wrapper
+else ifeq ($(MODULE),spi_slave_tb)
+  VERILOG_SOURCES = spi_slave_tb_wrapper.v $(SRC_DIR)/spi_slave_loader.v
+  TOPLEVEL := spi_slave_tb_wrapper
 else ifeq ($(MODULE),ic_tb)
   VERILOG_SOURCES = $(SRC_DIR)/InterruptController.v
   TOPLEVEL := InterruptController
 else ifeq ($(MODULE),timer_tb)
   VERILOG_SOURCES = $(SRC_DIR)/timer.v
   TOPLEVEL := ClockTimer
+else ifeq ($(MODULE),usb_phy_tb)
+  VERILOG_SOURCES = $(SRC_DIR)/usb/usb_phy.v
+  TOPLEVEL := usb_phy
 else
   VERILOG_SOURCES = $(SRC_DIR)/PS2Decoder.v
   COMPILE_ARGS += -I$(LIB_DIR) -I..
@@ -53,6 +59,12 @@ test-video-fetch:
 
 test-sdram-burst:
 	$(MAKE) MODULE=sdram_burst_tb SIM=$(SIM)
+
+test-spi-slave:
+	$(MAKE) MODULE=spi_slave_tb SIM=$(SIM)
+
+test-usb-phy:
+	$(MAKE) MODULE=usb_phy_tb SIM=$(SIM)
 
 test-all: clean-sim
 	$(MAKE) test-ic

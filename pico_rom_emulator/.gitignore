@@ -1,0 +1,2 @@
+# CMake build tree (includes a vendored copy of the Pico SDK)
+build/

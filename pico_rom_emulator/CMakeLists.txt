@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.13)
+
+# Pull in Pico SDK (must set PICO_SDK_PATH env var)
+include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+
+project(pico_rom_emulator C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+
+pico_sdk_init()
+
+# Enable FatFs SD driver debug output (DBG_PRINTF -> my_printf -> printf)
+# Remove NDEBUG so TRACE_PRINTF/DBG_PRINTF are emitted.
+add_compile_options(-UNDEBUG)
+
+# no-OS-FatFS-SD-SPI-RPi-Pico library (Carl Kugler)
+# Provides FAT32 + SD card (SPI) via the FatFs_SPI INTERFACE target.
+add_subdirectory(lib/no-OS-FatFS/FatFs_SPI build_fatfs)
+
+add_executable(pico_rom_emulator
+    src/main.c
+    src/spi_loader.c
+    src/sd_storage.c
+    src/hw_config.c
+    src/boot_manager.c
+    src/web_server.c
+    src/file_server.c
+    src/serial_bridge.c
+)
+
+# Enable USB serial for debug output
+pico_enable_stdio_usb(pico_rom_emulator 1)
+pico_enable_stdio_uart(pico_rom_emulator 0)
+
+target_include_directories(pico_rom_emulator PRIVATE
+    src
+    lib/no-OS-FatFS/FatFs_SPI/ff15/source
+    lib/no-OS-FatFS/FatFs_SPI/sd_driver
+    lib/no-OS-FatFS/FatFs_SPI/include
+)
+
+target_link_libraries(pico_rom_emulator
+    pico_stdlib
+    pico_multicore
+    pico_cyw43_arch_lwip_poll
+    hardware_spi
+    hardware_uart
+    hardware_gpio
+    FatFs_SPI
+)
+
+pico_add_extra_outputs(pico_rom_emulator)

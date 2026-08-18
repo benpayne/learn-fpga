@@ -1,0 +1,1220 @@
+/*
+ * web_server.c - WiFi + HTTP server for Pico W ROM emulator
+ *
+ * Runs on core 0. Connects to WiFi using credentials from SD card,
+ * then serves a simple HTTP API for firmware upload and status.
+ *
+ * Uses lwIP raw TCP API in polling mode (pico_cyw43_arch_lwip_poll).
+ */
+
+#include "web_server.h"
+#include "sd_storage.h"
+#include "boot_manager.h"
+#include "serial_bridge.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>  // strncasecmp
+#include <stdlib.h>
+
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "pico/cyw43_arch.h"
+#include "lwip/tcp.h"
+#include "lwip/pbuf.h"
+
+// memmem is a GNU extension, provide a local fallback
+static void *local_memmem(const void *haystack, size_t hlen,
+                           const void *needle, size_t nlen) {
+    if (nlen == 0) return (void *)haystack;
+    if (nlen > hlen) return NULL;
+    const uint8_t *h = (const uint8_t *)haystack;
+    const uint8_t *n = (const uint8_t *)needle;
+    size_t limit = hlen - nlen + 1;
+    for (size_t i = 0; i < limit; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, nlen) == 0) {
+            return (void *)(h + i);
+        }
+    }
+    return NULL;
+}
+#define memmem local_memmem
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+#define HTTP_PORT           80
+#define WIFI_CONNECT_TIMEOUT_MS  15000
+#define MAX_HEADER_SIZE     2048    // Max HTTP header we buffer
+#define UPLOAD_CHUNK_SIZE   4096    // Write to SD in 4KB chunks
+
+// Firmware paths on SD card
+#define FW_PATH_CURRENT     "/firmware/current.bin"
+#define FW_PATH_BACKUP      "/firmware/backup.bin"
+
+// File storage paths
+#define BIN_DIR             "/bin/"
+#define WIFI_CFG_PATH       "/wifi.cfg"
+
+// ---------------------------------------------------------------------------
+// Connection state machine for each TCP client
+// ---------------------------------------------------------------------------
+
+typedef enum {
+    CONN_READING_HEADERS,   // Accumulating header bytes
+    CONN_READING_BODY,      // Receiving request body (POST)
+    CONN_UPLOAD_STREAM,     // Streaming multipart file data to SD
+    CONN_DONE               // Response sent, waiting for close
+} conn_phase_t;
+
+typedef struct {
+    conn_phase_t phase;
+
+    // Header parsing
+    char         headers[MAX_HEADER_SIZE];
+    uint16_t     header_len;
+    bool         headers_complete;
+
+    // Parsed request line
+    char         method[8];         // GET, POST
+    char         path[64];          // /status, /upload/fw, etc.
+    uint32_t     content_length;
+
+    // Multipart upload state
+    char         boundary[72];      // multipart boundary string
+    bool         in_file_data;      // past the part headers
+    uint32_t     file_bytes_written;
+    bool         boundary_found;    // initial boundary located
+    char         upload_path[96];   // target path on SD (/firmware/... or /bin/...)
+    bool         upload_is_file;    // true: /upload/file (extract filename from part headers)
+    bool         upload_filename_resolved; // filename/target path resolved
+
+    // Body accumulation (for small JSON bodies like /reset)
+    char         body_buf[256];
+    uint16_t     body_len;
+    uint32_t     body_remaining;
+} http_conn_t;
+
+// ---------------------------------------------------------------------------
+// Module state
+// ---------------------------------------------------------------------------
+
+static struct tcp_pcb *http_listen_pcb = NULL;
+static bool           wifi_connected = false;
+static absolute_time_t boot_time;
+
+// ---------------------------------------------------------------------------
+// Forward declarations
+// ---------------------------------------------------------------------------
+
+static err_t  http_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err);
+static err_t  http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err);
+static err_t  http_sent_cb(void *arg, struct tcp_pcb *tpcb, u16_t len);
+static void   http_err_cb(void *arg, err_t err);
+static void   conn_close(struct tcp_pcb *tpcb, http_conn_t *conn);
+
+static void   parse_request_line(http_conn_t *conn);
+static void   parse_content_length(http_conn_t *conn);
+static void   parse_multipart_boundary(http_conn_t *conn);
+
+static void   handle_request(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_post_upload(struct tcp_pcb *tpcb, http_conn_t *conn,
+                                  const uint8_t *body, uint32_t body_len);
+static void   handle_post_reset(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_not_found(struct tcp_pcb *tpcb, http_conn_t *conn);
+
+// T027 - Serial endpoints (polling-based; not a true SSE stream due to
+// lwIP raw callback limitations)
+static void   handle_get_serial(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_post_serial(struct tcp_pcb *tpcb, http_conn_t *conn);
+
+// T030 - File management endpoints
+static void   handle_get_files(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_delete_file(struct tcp_pcb *tpcb, http_conn_t *conn);
+
+// T034 - Config endpoints
+static void   handle_get_config(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_post_config(struct tcp_pcb *tpcb, http_conn_t *conn);
+
+// JSON helpers
+static void   json_escape_into(char *dst, uint32_t dst_cap, const char *src);
+static void   json_escape_bytes_into(char *dst, uint32_t dst_cap,
+                                      const uint8_t *src, uint32_t src_len);
+static bool   json_extract_string(const char *json, const char *key,
+                                   char *out, uint32_t out_cap);
+
+static void   send_response(struct tcp_pcb *tpcb, http_conn_t *conn,
+                             const char *status, const char *content_type,
+                             const char *body, uint32_t body_len);
+static void   send_json(struct tcp_pcb *tpcb, http_conn_t *conn,
+                         const char *status, const char *json);
+
+// Upload streaming helpers
+static void   upload_init(http_conn_t *conn);
+static void   upload_process_data(struct tcp_pcb *tpcb, http_conn_t *conn,
+                                   const uint8_t *data, uint32_t len);
+static void   upload_finish(struct tcp_pcb *tpcb, http_conn_t *conn);
+
+// ---------------------------------------------------------------------------
+// WiFi initialization
+// ---------------------------------------------------------------------------
+
+bool web_server_init(void) {
+    char ssid[64]     = {0};
+    char password[64] = {0};
+    char hostname[64] = {0};
+
+    boot_time = get_absolute_time();
+
+    // Read WiFi credentials from SD card
+    if (!sd_read_wifi_config(ssid, password, hostname)) {
+        printf("[WIFI] No wifi.cfg on SD card, using defaults\n");
+    }
+
+    printf("[WIFI] SSID: %s, hostname: %s\n", ssid, hostname);
+
+    // Initialize CYW43 architecture (polling mode)
+    if (cyw43_arch_init()) {
+        printf("[WIFI] cyw43_arch_init failed\n");
+        return false;
+    }
+
+    cyw43_arch_enable_sta_mode();
+
+    // Set hostname for mDNS
+    // Note: lwIP netif hostname is set before DHCP to advertise it
+    extern struct netif *netif_default;
+    if (netif_default) {
+        netif_set_hostname(netif_default, hostname);
+    }
+
+    printf("[WIFI] Connecting to '%s'...\n", ssid);
+
+    int err = cyw43_arch_wifi_connect_timeout_ms(ssid, password,
+                                                  CYW43_AUTH_WPA2_AES_PSK,
+                                                  WIFI_CONNECT_TIMEOUT_MS);
+    if (err != 0) {
+        printf("[WIFI] Connection failed (err=%d)\n", err);
+        return false;
+    }
+
+    wifi_connected = true;
+
+    // Print IP address
+    if (netif_default) {
+        printf("[WIFI] Connected! IP: %s\n",
+               ipaddr_ntoa(netif_ip4_addr(netif_default)));
+    }
+
+    // Start HTTP server
+    http_listen_pcb = tcp_new();
+    if (!http_listen_pcb) {
+        printf("[HTTP] Failed to create PCB\n");
+        return false;
+    }
+
+    err_t bind_err = tcp_bind(http_listen_pcb, IP_ADDR_ANY, HTTP_PORT);
+    if (bind_err != ERR_OK) {
+        printf("[HTTP] Bind failed (err=%d)\n", bind_err);
+        tcp_close(http_listen_pcb);
+        http_listen_pcb = NULL;
+        return false;
+    }
+
+    http_listen_pcb = tcp_listen(http_listen_pcb);
+    if (!http_listen_pcb) {
+        printf("[HTTP] Listen failed\n");
+        return false;
+    }
+
+    tcp_accept(http_listen_pcb, http_accept_cb);
+
+    printf("[HTTP] Server listening on port %d\n", HTTP_PORT);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Poll (called from core 0 main loop)
+// ---------------------------------------------------------------------------
+
+void web_server_poll(void) {
+    cyw43_arch_poll();
+}
+
+bool web_server_wifi_connected(void) {
+    return wifi_connected;
+}
+
+int web_server_get_rssi(void) {
+    int32_t rssi = 0;
+    cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+    return (int)rssi;
+}
+
+// ---------------------------------------------------------------------------
+// TCP callbacks
+// ---------------------------------------------------------------------------
+
+static err_t http_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err) {
+    (void)arg;
+    if (err != ERR_OK || !newpcb) return ERR_VAL;
+
+    // Allocate per-connection state
+    http_conn_t *conn = calloc(1, sizeof(http_conn_t));
+    if (!conn) {
+        tcp_abort(newpcb);
+        return ERR_MEM;
+    }
+    conn->phase = CONN_READING_HEADERS;
+
+    tcp_arg(newpcb, conn);
+    tcp_recv(newpcb, http_recv_cb);
+    tcp_sent(newpcb, http_sent_cb);
+    tcp_err(newpcb, http_err_cb);
+
+    // Lower priority so WiFi maintenance isn't starved
+    tcp_setprio(newpcb, TCP_PRIO_MIN);
+
+    return ERR_OK;
+}
+
+static err_t http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
+    http_conn_t *conn = (http_conn_t *)arg;
+
+    // Connection closed by remote
+    if (!p) {
+        conn_close(tpcb, conn);
+        return ERR_OK;
+    }
+
+    if (err != ERR_OK) {
+        pbuf_free(p);
+        conn_close(tpcb, conn);
+        return err;
+    }
+
+    // Process all pbufs in the chain
+    struct pbuf *q = p;
+    while (q) {
+        const uint8_t *data = (const uint8_t *)q->payload;
+        uint16_t data_len = q->len;
+
+        switch (conn->phase) {
+
+        case CONN_READING_HEADERS: {
+            // Append to header buffer
+            uint16_t space = MAX_HEADER_SIZE - conn->header_len - 1;
+            uint16_t copy = (data_len < space) ? data_len : space;
+            memcpy(conn->headers + conn->header_len, data, copy);
+            conn->header_len += copy;
+            conn->headers[conn->header_len] = '\0';
+
+            // Check for end of headers (\r\n\r\n)
+            char *hdr_end = strstr(conn->headers, "\r\n\r\n");
+            if (hdr_end) {
+                conn->headers_complete = true;
+                uint32_t header_total = (uint32_t)(hdr_end - conn->headers) + 4;
+
+                parse_request_line(conn);
+                parse_content_length(conn);
+
+                // Any data after the header boundary is body data
+                uint32_t body_in_this_chunk = conn->header_len - header_total;
+                const uint8_t *body_start = (const uint8_t *)(conn->headers + header_total);
+
+                if (strcmp(conn->method, "GET") == 0 || conn->content_length == 0) {
+                    // No body expected
+                    handle_request(tpcb, conn);
+                } else if (strcmp(conn->path, "/upload/fw") == 0 ||
+                           strcmp(conn->path, "/upload/file") == 0) {
+                    // Multipart upload -- stream to SD
+                    conn->upload_is_file = (strcmp(conn->path, "/upload/file") == 0);
+                    parse_multipart_boundary(conn);
+                    upload_init(conn);
+                    conn->phase = CONN_UPLOAD_STREAM;
+                    conn->body_remaining = conn->content_length - body_in_this_chunk;
+                    if (body_in_this_chunk > 0) {
+                        upload_process_data(tpcb, conn, body_start, body_in_this_chunk);
+                    }
+                    if (conn->body_remaining == 0) {
+                        upload_finish(tpcb, conn);
+                    }
+                } else {
+                    // Small body (e.g., JSON for /reset)
+                    conn->phase = CONN_READING_BODY;
+                    conn->body_remaining = conn->content_length;
+                    if (body_in_this_chunk > 0) {
+                        uint16_t bc = (body_in_this_chunk < sizeof(conn->body_buf))
+                                      ? body_in_this_chunk : sizeof(conn->body_buf) - 1;
+                        memcpy(conn->body_buf, body_start, bc);
+                        conn->body_len = bc;
+                        conn->body_remaining -= body_in_this_chunk;
+                    }
+                    if (conn->body_remaining == 0) {
+                        conn->body_buf[conn->body_len] = '\0';
+                        handle_request(tpcb, conn);
+                    }
+                }
+            }
+            break;
+        }
+
+        case CONN_READING_BODY: {
+            uint16_t space = sizeof(conn->body_buf) - conn->body_len - 1;
+            uint16_t copy = (data_len < space) ? data_len : space;
+            memcpy(conn->body_buf + conn->body_len, data, copy);
+            conn->body_len += copy;
+            conn->body_remaining -= data_len; // track full length even if we don't buffer all
+
+            if (conn->body_remaining == 0) {
+                conn->body_buf[conn->body_len] = '\0';
+                handle_request(tpcb, conn);
+            }
+            break;
+        }
+
+        case CONN_UPLOAD_STREAM: {
+            upload_process_data(tpcb, conn, data, data_len);
+            if (data_len >= conn->body_remaining) {
+                conn->body_remaining = 0;
+            } else {
+                conn->body_remaining -= data_len;
+            }
+            if (conn->body_remaining == 0) {
+                upload_finish(tpcb, conn);
+            }
+            break;
+        }
+
+        case CONN_DONE:
+            // Ignore further data after response sent
+            break;
+        }
+
+        q = q->next;
+    }
+
+    tcp_recved(tpcb, p->tot_len);
+    pbuf_free(p);
+    return ERR_OK;
+}
+
+static err_t http_sent_cb(void *arg, struct tcp_pcb *tpcb, u16_t len) {
+    (void)len;
+    http_conn_t *conn = (http_conn_t *)arg;
+    if (conn && conn->phase == CONN_DONE) {
+        conn_close(tpcb, conn);
+    }
+    return ERR_OK;
+}
+
+static void http_err_cb(void *arg, err_t err) {
+    (void)err;
+    http_conn_t *conn = (http_conn_t *)arg;
+    if (conn) {
+        free(conn);
+    }
+}
+
+static void conn_close(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    if (conn) {
+        free(conn);
+    }
+    if (tpcb) {
+        tcp_arg(tpcb, NULL);
+        tcp_recv(tpcb, NULL);
+        tcp_sent(tpcb, NULL);
+        tcp_err(tpcb, NULL);
+        tcp_close(tpcb);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header parsing helpers
+// ---------------------------------------------------------------------------
+
+static void parse_request_line(http_conn_t *conn) {
+    // Parse "GET /path HTTP/1.1\r\n"
+    const char *p = conn->headers;
+
+    // Method
+    int i = 0;
+    while (*p && *p != ' ' && i < (int)sizeof(conn->method) - 1) {
+        conn->method[i++] = *p++;
+    }
+    conn->method[i] = '\0';
+
+    // Skip space
+    while (*p == ' ') p++;
+
+    // Path
+    i = 0;
+    while (*p && *p != ' ' && *p != '?' && i < (int)sizeof(conn->path) - 1) {
+        conn->path[i++] = *p++;
+    }
+    conn->path[i] = '\0';
+}
+
+static void parse_content_length(http_conn_t *conn) {
+    conn->content_length = 0;
+    // Case-insensitive search for Content-Length header
+    const char *cl = conn->headers;
+    while ((cl = strchr(cl, '\n')) != NULL) {
+        cl++;  // skip past \n
+        if (strncasecmp(cl, "Content-Length:", 15) == 0) {
+            const char *val = cl + 15;
+            while (*val == ' ') val++;
+            conn->content_length = (uint32_t)strtoul(val, NULL, 10);
+            return;
+        }
+    }
+}
+
+static void parse_multipart_boundary(http_conn_t *conn) {
+    conn->boundary[0] = '\0';
+    const char *ct = conn->headers;
+    while ((ct = strchr(ct, '\n')) != NULL) {
+        ct++;
+        if (strncasecmp(ct, "Content-Type:", 13) == 0) {
+            const char *b = strstr(ct, "boundary=");
+            if (b) {
+                b += 9;
+                // Boundary may or may not be quoted
+                if (*b == '"') b++;
+                int i = 0;
+                while (*b && *b != '\r' && *b != '\n' && *b != '"' &&
+                       i < (int)sizeof(conn->boundary) - 1) {
+                    conn->boundary[i++] = *b++;
+                }
+                conn->boundary[i] = '\0';
+            }
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request routing
+// ---------------------------------------------------------------------------
+
+static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    printf("[HTTP] %s %s\n", conn->method, conn->path);
+
+    if (strcmp(conn->method, "GET") == 0) {
+        if (strcmp(conn->path, "/") == 0) {
+            handle_get_root(tpcb, conn);
+        } else if (strcmp(conn->path, "/status") == 0) {
+            handle_get_status(tpcb, conn);
+        } else if (strcmp(conn->path, "/serial") == 0) {
+            handle_get_serial(tpcb, conn);
+        } else if (strcmp(conn->path, "/files") == 0) {
+            handle_get_files(tpcb, conn);
+        } else if (strcmp(conn->path, "/config") == 0) {
+            handle_get_config(tpcb, conn);
+        } else {
+            handle_not_found(tpcb, conn);
+        }
+    } else if (strcmp(conn->method, "POST") == 0) {
+        if (strcmp(conn->path, "/reset") == 0) {
+            handle_post_reset(tpcb, conn);
+        } else if (strcmp(conn->path, "/serial") == 0) {
+            handle_post_serial(tpcb, conn);
+        } else if (strcmp(conn->path, "/config") == 0) {
+            handle_post_config(tpcb, conn);
+        } else if (strcmp(conn->path, "/upload/fw") == 0 ||
+                   strcmp(conn->path, "/upload/file") == 0) {
+            // Upload is handled via streaming, shouldn't reach here
+            // unless content_length was 0
+            send_json(tpcb, conn, "400 Bad Request",
+                      "{\"ok\":false,\"error\":\"empty upload\"}");
+        } else {
+            handle_not_found(tpcb, conn);
+        }
+    } else if (strcmp(conn->method, "DELETE") == 0) {
+        if (strncmp(conn->path, "/files/", 7) == 0) {
+            handle_delete_file(tpcb, conn);
+        } else {
+            handle_not_found(tpcb, conn);
+        }
+    } else {
+        handle_not_found(tpcb, conn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET / - Simple status page (placeholder for T019 real UI)
+// ---------------------------------------------------------------------------
+
+static const char INDEX_HTML[] =
+    "<!DOCTYPE html><html><head>"
+    "<title>Pico ROM Emulator</title>"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<style>"
+    "body{font-family:sans-serif;max-width:600px;margin:2em auto;padding:0 1em}"
+    "h1{color:#333}pre{background:#f4f4f4;padding:1em;overflow-x:auto}"
+    ".btn{display:inline-block;padding:.5em 1em;margin:.5em;background:#0066cc;"
+    "color:white;border:none;border-radius:4px;cursor:pointer;font-size:1em}"
+    "</style></head><body>"
+    "<h1>Pico ROM Emulator</h1>"
+    "<p>WiFi-enabled FPGA firmware loader</p>"
+    "<h2>Status</h2>"
+    "<pre id=\"st\">Loading...</pre>"
+    "<h2>Upload Firmware</h2>"
+    "<form method=\"POST\" action=\"/upload/fw\" enctype=\"multipart/form-data\">"
+    "<input type=\"file\" name=\"firmware\" accept=\".bin\">"
+    "<button type=\"submit\" class=\"btn\">Upload</button>"
+    "</form>"
+    "<h2>Controls</h2>"
+    "<button class=\"btn\" onclick=\"doReset(false)\">Reset FPGA</button>"
+    "<button class=\"btn\" onclick=\"doReset(true)\">Reload + Reset</button>"
+    "<script>"
+    "fetch('/status').then(r=>r.json()).then(j=>{"
+    "document.getElementById('st').textContent=JSON.stringify(j,null,2)});"
+    "function doReset(reload){"
+    "fetch('/reset',{method:'POST',headers:{'Content-Type':'application/json'},"
+    "body:JSON.stringify({reload:reload})}).then(r=>r.json())"
+    ".then(j=>alert(j.ok?'Reset sent':'Error: '+JSON.stringify(j)))}"
+    "</script></body></html>";
+
+static void handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    send_response(tpcb, conn, "200 OK", "text/html",
+                  INDEX_HTML, sizeof(INDEX_HTML) - 1);
+}
+
+// ---------------------------------------------------------------------------
+// GET /status - JSON status
+// ---------------------------------------------------------------------------
+
+static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    uint32_t uptime_s = (uint32_t)(absolute_time_diff_us(boot_time, get_absolute_time())
+                                   / 1000000ULL);
+    int32_t fw_size = sd_file_size(FW_PATH_CURRENT);
+    int rssi = web_server_get_rssi();
+
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"state\":\"running\","
+             "\"fw_name\":\"current.bin\","
+             "\"fw_size\":%ld,"
+             "\"uptime_s\":%lu,"
+             "\"wifi_rssi\":%d,"
+             "\"sd_present\":%s,"
+             "\"fpga_ready\":%s}",
+             (long)fw_size,
+             (unsigned long)uptime_s,
+             rssi,
+             sd_is_present() ? "true" : "false",
+             fpga_is_ready() ? "true" : "false");
+
+    send_json(tpcb, conn, "200 OK", json);
+}
+
+// ---------------------------------------------------------------------------
+// POST /reset - Trigger FPGA reset via inter-core FIFO
+// ---------------------------------------------------------------------------
+
+static void handle_post_reset(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    // Parse JSON body for {"reload": true/false}
+    bool reload = false;
+    const char *r = strstr(conn->body_buf, "\"reload\"");
+    if (r) {
+        r += 8;
+        // Skip to value
+        while (*r == ' ' || *r == ':') r++;
+        if (strncmp(r, "true", 4) == 0) {
+            reload = true;
+        }
+    }
+
+    printf("[HTTP] Reset requested (reload=%s)\n", reload ? "true" : "false");
+
+    // Send command to core 1 via multicore FIFO
+    // Encode: bit 0 = reload flag
+    uint32_t cmd = CORE1_CMD_RESET | (reload ? 0x100 : 0);
+    multicore_fifo_push_blocking(cmd);
+
+    send_json(tpcb, conn, "200 OK", "{\"ok\":true}");
+}
+
+// ---------------------------------------------------------------------------
+// POST /upload/fw - Multipart file upload, streamed to SD
+// ---------------------------------------------------------------------------
+
+static void upload_init(http_conn_t *conn) {
+    conn->in_file_data = false;
+    conn->file_bytes_written = 0;
+    conn->boundary_found = false;
+    conn->upload_filename_resolved = false;
+    conn->upload_path[0] = '\0';
+
+    if (!conn->upload_is_file) {
+        // Firmware upload: fixed path with backup rotation
+        if (sd_file_exists(FW_PATH_CURRENT)) {
+            sd_delete_file(FW_PATH_BACKUP);
+            sd_rename_file(FW_PATH_CURRENT, FW_PATH_BACKUP);
+        }
+        strncpy(conn->upload_path, FW_PATH_CURRENT,
+                sizeof(conn->upload_path) - 1);
+        conn->upload_path[sizeof(conn->upload_path) - 1] = '\0';
+        conn->upload_filename_resolved = true;
+        sd_write_file_start(conn->upload_path);
+    }
+    // For /upload/file we wait until we've seen the part headers, so we can
+    // extract the original filename and route it to /bin/<filename>.
+}
+
+// Extract the filename from a multipart part's Content-Disposition header.
+// buf must be a null-terminated string containing the part headers.
+static bool extract_part_filename(const char *buf, char *out, uint32_t out_cap) {
+    const char *cd = buf;
+    // Case-insensitive search for "filename="
+    while (*cd) {
+        if ((cd[0] == 'f' || cd[0] == 'F') &&
+            strncasecmp(cd, "filename=", 9) == 0) {
+            const char *p = cd + 9;
+            if (*p == '"') p++;
+            // Copy basename only (strip any path components)
+            const char *last_slash = NULL;
+            for (const char *s = p; *s && *s != '"' && *s != '\r' &&
+                                    *s != '\n' && *s != ';'; s++) {
+                if (*s == '/' || *s == '\\') last_slash = s;
+            }
+            const char *start = last_slash ? (last_slash + 1) : p;
+            uint32_t i = 0;
+            while (*start && *start != '"' && *start != '\r' &&
+                   *start != '\n' && *start != ';' && i < out_cap - 1) {
+                out[i++] = *start++;
+            }
+            out[i] = '\0';
+            return i > 0;
+        }
+        cd++;
+    }
+    return false;
+}
+
+static void upload_process_data(struct tcp_pcb *tpcb, http_conn_t *conn,
+                                 const uint8_t *data, uint32_t len) {
+    (void)tpcb;
+
+    // Simple multipart parser:
+    // 1. Find first boundary (skip preamble)
+    // 2. Find blank line after part headers (file data starts after \r\n\r\n)
+    // 3. Stream file data until final boundary "--boundary--"
+    //
+    // This is a minimal parser -- handles the common case of a single file
+    // upload from a browser form. Not a general-purpose multipart decoder.
+
+    uint32_t pos = 0;
+
+    while (pos < len) {
+        if (!conn->boundary_found) {
+            // Scan for first boundary
+            const char *found = memmem(data + pos, len - pos,
+                                       conn->boundary, strlen(conn->boundary));
+            if (found) {
+                conn->boundary_found = true;
+                pos = (uint32_t)(found - (const char *)data) +
+                      (uint32_t)strlen(conn->boundary);
+                // Skip past \r\n after boundary
+                if (pos + 1 < len && data[pos] == '\r' && data[pos+1] == '\n') {
+                    pos += 2;
+                }
+            } else {
+                // No boundary yet, discard
+                return;
+            }
+        }
+
+        if (!conn->in_file_data) {
+            // Scan for end of part headers (\r\n\r\n)
+            const char *hdr_end = memmem(data + pos, len - pos, "\r\n\r\n", 4);
+            if (hdr_end) {
+                // If this is a /upload/file request, resolve the filename
+                // from the part's Content-Disposition header.
+                if (conn->upload_is_file && !conn->upload_filename_resolved) {
+                    // Temporarily null-terminate the part headers so we can
+                    // scan with string functions. The bytes at hdr_end (\r)
+                    // will be restored implicitly since we advance past them.
+                    char hdrs[256];
+                    uint32_t hdr_len =
+                        (uint32_t)(hdr_end - (const char *)(data + pos));
+                    if (hdr_len >= sizeof(hdrs)) hdr_len = sizeof(hdrs) - 1;
+                    memcpy(hdrs, data + pos, hdr_len);
+                    hdrs[hdr_len] = '\0';
+
+                    char filename[64];
+                    if (!extract_part_filename(hdrs, filename, sizeof(filename))) {
+                        strncpy(filename, "unnamed.bin", sizeof(filename) - 1);
+                        filename[sizeof(filename) - 1] = '\0';
+                    }
+                    snprintf(conn->upload_path, sizeof(conn->upload_path),
+                             "%s%s", BIN_DIR, filename);
+                    sd_write_file_start(conn->upload_path);
+                    conn->upload_filename_resolved = true;
+                    printf("[HTTP] Uploading to %s\n", conn->upload_path);
+                }
+                pos = (uint32_t)(hdr_end - (const char *)data) + 4;
+                conn->in_file_data = true;
+            } else {
+                // Headers not complete yet, wait for more data
+                return;
+            }
+        }
+
+        if (conn->in_file_data) {
+            // Write file data, but watch for final boundary
+            // The final boundary is "\r\n--boundary--"
+            uint32_t remaining = len - pos;
+
+            // Check if final boundary is in this chunk
+            char end_marker[80];
+            snprintf(end_marker, sizeof(end_marker), "\r\n--%s--", conn->boundary);
+            size_t em_len = strlen(end_marker);
+
+            const char *end_pos = memmem(data + pos, remaining,
+                                          end_marker, em_len);
+            if (end_pos) {
+                // Write data up to the boundary
+                uint32_t write_len = (uint32_t)(end_pos - (const char *)(data + pos));
+                if (write_len > 0) {
+                    sd_write_file_chunk(data + pos, write_len);
+                    conn->file_bytes_written += write_len;
+                }
+                conn->in_file_data = false;
+                return;
+            }
+
+            // No end boundary -- but it might span across chunks.
+            // Hold back the last em_len bytes to avoid writing partial boundary.
+            uint32_t safe_len = remaining;
+            if (safe_len > em_len) {
+                safe_len -= (uint32_t)em_len;
+            } else {
+                // Very small chunk, hold it all back
+                // (This is a simplification -- a production parser would
+                //  buffer the tail. For firmware files >4KB this is fine.)
+                safe_len = 0;
+            }
+
+            if (safe_len > 0) {
+                sd_write_file_chunk(data + pos, safe_len);
+                conn->file_bytes_written += safe_len;
+            }
+            return;
+        }
+    }
+}
+
+static void upload_finish(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    sd_write_file_finish();
+
+    char json[192];
+    if (conn->upload_is_file) {
+        char escaped[128];
+        json_escape_into(escaped, sizeof(escaped), conn->upload_path);
+        snprintf(json, sizeof(json),
+                 "{\"ok\":true,\"size\":%lu,\"path\":\"%s\"}",
+                 (unsigned long)conn->file_bytes_written, escaped);
+    } else {
+        snprintf(json, sizeof(json),
+                 "{\"ok\":true,\"size\":%lu,\"name\":\"current.bin\"}",
+                 (unsigned long)conn->file_bytes_written);
+    }
+
+    printf("[HTTP] Upload complete: %lu bytes -> %s\n",
+           (unsigned long)conn->file_bytes_written,
+           conn->upload_path[0] ? conn->upload_path : "(none)");
+
+    send_json(tpcb, conn, "200 OK", json);
+}
+
+// Unused -- upload goes through streaming path, but keep for routing fallback
+static void handle_post_upload(struct tcp_pcb *tpcb, http_conn_t *conn,
+                                const uint8_t *body, uint32_t body_len) {
+    (void)body;
+    (void)body_len;
+    send_json(tpcb, conn, "400 Bad Request",
+              "{\"ok\":false,\"error\":\"upload not streamed\"}");
+}
+
+// ---------------------------------------------------------------------------
+// 404 handler
+// ---------------------------------------------------------------------------
+
+static void handle_not_found(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    send_json(tpcb, conn, "404 Not Found",
+              "{\"error\":\"not found\"}");
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+// Escape a null-terminated string into a JSON string value (no surrounding
+// quotes). Handles the minimum required set: ", \, and control chars.
+static void json_escape_into(char *dst, uint32_t dst_cap, const char *src) {
+    uint32_t i = 0;
+    if (dst_cap == 0) return;
+    while (*src && i + 7 < dst_cap) {  // reserve room for \uXXXX + NUL
+        unsigned char c = (unsigned char)*src++;
+        if (c == '"' || c == '\\') {
+            dst[i++] = '\\';
+            dst[i++] = (char)c;
+        } else if (c == '\n') { dst[i++] = '\\'; dst[i++] = 'n'; }
+          else if (c == '\r') { dst[i++] = '\\'; dst[i++] = 'r'; }
+          else if (c == '\t') { dst[i++] = '\\'; dst[i++] = 't'; }
+          else if (c == '\b') { dst[i++] = '\\'; dst[i++] = 'b'; }
+          else if (c == '\f') { dst[i++] = '\\'; dst[i++] = 'f'; }
+          else if (c < 0x20) {
+            i += (uint32_t)snprintf(dst + i, dst_cap - i, "\\u%04x", c);
+        } else {
+            dst[i++] = (char)c;
+        }
+    }
+    dst[i] = '\0';
+}
+
+// Escape a byte buffer (not necessarily null-terminated) into a JSON string
+// value. Non-printable bytes become \u00XX escapes so arbitrary binary
+// serial output can be transported safely in JSON.
+static void json_escape_bytes_into(char *dst, uint32_t dst_cap,
+                                    const uint8_t *src, uint32_t src_len) {
+    uint32_t i = 0;
+    if (dst_cap == 0) return;
+    for (uint32_t s = 0; s < src_len && i + 7 < dst_cap; s++) {
+        unsigned char c = src[s];
+        if (c == '"' || c == '\\') {
+            dst[i++] = '\\';
+            dst[i++] = (char)c;
+        } else if (c == '\n') { dst[i++] = '\\'; dst[i++] = 'n'; }
+          else if (c == '\r') { dst[i++] = '\\'; dst[i++] = 'r'; }
+          else if (c == '\t') { dst[i++] = '\\'; dst[i++] = 't'; }
+          else if (c >= 0x20 && c < 0x7f) {
+            dst[i++] = (char)c;
+        } else {
+            i += (uint32_t)snprintf(dst + i, dst_cap - i, "\\u%04x", c);
+        }
+    }
+    dst[i] = '\0';
+}
+
+// Extract a JSON string value for the given key into out. Lightweight and
+// not a full JSON parser -- expects: "key":"value" with no escape sequences
+// inside the value. Returns true if the key was found.
+static bool json_extract_string(const char *json, const char *key,
+                                 char *out, uint32_t out_cap) {
+    if (out_cap == 0) return false;
+    out[0] = '\0';
+
+    char needle[48];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char *k = strstr(json, needle);
+    if (!k) return false;
+    k += strlen(needle);
+    while (*k == ' ' || *k == ':' || *k == '\t') k++;
+    if (*k != '"') return false;
+    k++;
+
+    uint32_t i = 0;
+    while (*k && *k != '"' && i < out_cap - 1) {
+        if (*k == '\\' && k[1]) {
+            // Minimal unescape for \\ \" \n \r \t
+            char c = k[1];
+            switch (c) {
+                case 'n': out[i++] = '\n'; break;
+                case 'r': out[i++] = '\r'; break;
+                case 't': out[i++] = '\t'; break;
+                default:  out[i++] = c;    break;
+            }
+            k += 2;
+        } else {
+            out[i++] = *k++;
+        }
+    }
+    out[i] = '\0';
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// T027 - GET /serial : drain serial-bridge buffer and return as JSON
+//
+// NOTE: Server-Sent Events require a long-lived TCP connection, which is
+// awkward under lwIP's raw TCP callback model (no thread to block in). We
+// ship a simplified polling endpoint instead: each GET /serial returns the
+// serial bytes currently buffered as a single JSON object. Clients poll
+// this endpoint (e.g. every 250 ms) to stream output. The path/content-type
+// remain SSE-compatible so a future upgrade can evolve in place.
+// ---------------------------------------------------------------------------
+
+static void handle_get_serial(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    static uint8_t buf[512];
+    int n = serial_bridge_read(buf, (int)sizeof(buf));
+    if (n < 0) n = 0;
+
+    // Worst case: every byte becomes \u00XX = 6 chars. 512 * 6 = 3072.
+    // Keep these static to avoid blowing the core-0 stack on Pico W.
+    static char escaped[3200];
+    static char json[4096];
+    json_escape_bytes_into(escaped, sizeof(escaped), buf, (uint32_t)n);
+
+    snprintf(json, sizeof(json),
+             "{\"text\":\"%s\",\"bytes\":%d}",
+             escaped, n);
+    send_json(tpcb, conn, "200 OK", json);
+}
+
+// ---------------------------------------------------------------------------
+// T027 - POST /serial : send text toward the FPGA
+//
+// Currently logs the request and acknowledges. No SPI SERIAL_TX command is
+// defined yet; actually delivering bytes to FemtoRV would require either
+// wiring the Pico UART TX to the FPGA's UART RX or extending the mailbox
+// SPI protocol. Scope note is intentional -- see CLAUDE.md roadmap.
+// ---------------------------------------------------------------------------
+
+static void handle_post_serial(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    char text[256];
+    if (json_extract_string(conn->body_buf, "text", text, sizeof(text))) {
+        printf("[HTTP] POST /serial text=\"%s\" (not wired to FPGA yet)\n",
+               text);
+    } else {
+        printf("[HTTP] POST /serial: no 'text' field\n");
+    }
+    // Always ack -- client has no way to act on failure right now.
+    send_json(tpcb, conn, "200 OK", "{\"ok\":true}");
+}
+
+// ---------------------------------------------------------------------------
+// T030 - GET /files : list a directory (default /bin/)
+// ---------------------------------------------------------------------------
+
+static void handle_get_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    // Path parsing stops at '?', so the query string is in conn->headers on
+    // the first line. Re-scan the request line for "path=".
+    char path[64];
+    strncpy(path, BIN_DIR, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+
+    const char *q = strchr(conn->headers, '?');
+    const char *end_of_line = strchr(conn->headers, '\r');
+    if (q && (!end_of_line || q < end_of_line)) {
+        const char *pk = strstr(q, "path=");
+        if (pk && (!end_of_line || pk < end_of_line)) {
+            pk += 5;
+            uint32_t i = 0;
+            while (*pk && *pk != ' ' && *pk != '&' && *pk != '\r' &&
+                   i < sizeof(path) - 1) {
+                path[i++] = *pk++;
+            }
+            path[i] = '\0';
+        }
+    }
+
+    // List up to 64 entries
+    #define LIST_MAX 64
+    static char     names[LIST_MAX][24];
+    static uint32_t sizes[LIST_MAX];
+    static bool     is_dir[LIST_MAX];
+
+    int count = sd_list_dir(path, names, sizes, is_dir, LIST_MAX, 0);
+    if (count < 0) count = 0;
+
+    // Build JSON. Worst-case: 64 entries * ~60 chars = 3840 + overhead.
+    static char json[4608];
+    uint32_t off = 0;
+    char esc_path[96];
+    json_escape_into(esc_path, sizeof(esc_path), path);
+    off += (uint32_t)snprintf(json + off, sizeof(json) - off,
+                              "{\"path\":\"%s\",\"files\":[", esc_path);
+    for (int i = 0; i < count; i++) {
+        char esc_name[56];
+        json_escape_into(esc_name, sizeof(esc_name), names[i]);
+        off += (uint32_t)snprintf(json + off, sizeof(json) - off,
+                                  "%s{\"name\":\"%s\",\"size\":%lu,"
+                                  "\"is_dir\":%s}",
+                                  i == 0 ? "" : ",",
+                                  esc_name,
+                                  (unsigned long)sizes[i],
+                                  is_dir[i] ? "true" : "false");
+        if (off + 64 >= sizeof(json)) break;  // safety
+    }
+    snprintf(json + off, sizeof(json) - off, "]}");
+    send_json(tpcb, conn, "200 OK", json);
+}
+
+// ---------------------------------------------------------------------------
+// T030 - DELETE /files/:name : delete a file from /bin/
+// ---------------------------------------------------------------------------
+
+static void handle_delete_file(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    // path is "/files/<name>"
+    const char *name = conn->path + 7;
+    if (*name == '\0') {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"missing name\"}");
+        return;
+    }
+
+    // Reject path separators or parent-directory references for safety.
+    for (const char *c = name; *c; c++) {
+        if (*c == '/' || *c == '\\' ||
+            (*c == '.' && c[1] == '.')) {
+            send_json(tpcb, conn, "400 Bad Request",
+                      "{\"ok\":false,\"error\":\"invalid name\"}");
+            return;
+        }
+    }
+
+    char full_path[96];
+    snprintf(full_path, sizeof(full_path), "%s%s", BIN_DIR, name);
+
+    if (!sd_file_exists(full_path)) {
+        send_json(tpcb, conn, "404 Not Found",
+                  "{\"ok\":false,\"error\":\"not found\"}");
+        return;
+    }
+
+    if (sd_delete_file(full_path)) {
+        printf("[HTTP] Deleted %s\n", full_path);
+        send_json(tpcb, conn, "200 OK", "{\"ok\":true}");
+    } else {
+        send_json(tpcb, conn, "500 Internal Server Error",
+                  "{\"ok\":false,\"error\":\"delete failed\"}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T034 - GET /config : return hostname/ssid from wifi.cfg (password omitted)
+// ---------------------------------------------------------------------------
+
+static void handle_get_config(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    char ssid[64]     = {0};
+    char password[64] = {0};
+    char hostname[64] = {0};
+    (void)password;  // intentionally not returned
+
+    sd_read_wifi_config(ssid, password, hostname);
+
+    char esc_host[96], esc_ssid[96];
+    json_escape_into(esc_host, sizeof(esc_host), hostname);
+    json_escape_into(esc_ssid, sizeof(esc_ssid), ssid);
+
+    char json[320];
+    snprintf(json, sizeof(json),
+             "{\"hostname\":\"%s\",\"ssid\":\"%s\","
+             "\"fw_boot\":\"current.bin\"}",
+             esc_host, esc_ssid);
+    send_json(tpcb, conn, "200 OK", json);
+}
+
+// ---------------------------------------------------------------------------
+// T034 - POST /config : write /wifi.cfg with hostname/ssid/password.
+//
+// wifi.cfg format (matches sd_read_wifi_config parser):
+//   ssid=...
+//   password=...
+//   hostname=...
+// ---------------------------------------------------------------------------
+
+static void handle_post_config(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    char hostname[64] = {0};
+    char ssid[64]     = {0};
+    char password[64] = {0};
+
+    bool have_host = json_extract_string(conn->body_buf, "hostname",
+                                          hostname, sizeof(hostname));
+    bool have_ssid = json_extract_string(conn->body_buf, "ssid",
+                                          ssid, sizeof(ssid));
+    bool have_pw   = json_extract_string(conn->body_buf, "password",
+                                          password, sizeof(password));
+
+    if (!have_host && !have_ssid && !have_pw) {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"no fields\"}");
+        return;
+    }
+
+    // If any field was omitted, keep the existing value.
+    char old_ssid[64] = {0}, old_pw[64] = {0}, old_host[64] = {0};
+    sd_read_wifi_config(old_ssid, old_pw, old_host);
+    if (!have_host) strncpy(hostname, old_host, sizeof(hostname) - 1);
+    if (!have_ssid) strncpy(ssid,     old_ssid, sizeof(ssid) - 1);
+    if (!have_pw)   strncpy(password, old_pw,   sizeof(password) - 1);
+
+    // Build file contents
+    char contents[320];
+    int n = snprintf(contents, sizeof(contents),
+                     "ssid=%s\npassword=%s\nhostname=%s\n",
+                     ssid, password, hostname);
+    if (n <= 0 || n >= (int)sizeof(contents)) {
+        send_json(tpcb, conn, "500 Internal Server Error",
+                  "{\"ok\":false,\"error\":\"config too large\"}");
+        return;
+    }
+
+    if (sd_write_file_start(WIFI_CFG_PATH) != 0) {
+        send_json(tpcb, conn, "500 Internal Server Error",
+                  "{\"ok\":false,\"error\":\"sd write open failed\"}");
+        return;
+    }
+    if (sd_write_file_chunk((const uint8_t *)contents, (uint32_t)n) < 0) {
+        sd_write_file_finish();
+        send_json(tpcb, conn, "500 Internal Server Error",
+                  "{\"ok\":false,\"error\":\"sd write failed\"}");
+        return;
+    }
+    if (sd_write_file_finish() != 0) {
+        send_json(tpcb, conn, "500 Internal Server Error",
+                  "{\"ok\":false,\"error\":\"sd close failed\"}");
+        return;
+    }
+
+    printf("[HTTP] Wrote %s (ssid=%s, hostname=%s)\n",
+           WIFI_CFG_PATH, ssid, hostname);
+
+    send_json(tpcb, conn, "200 OK",
+              "{\"ok\":true,\"reboot_required\":true}");
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+static void send_response(struct tcp_pcb *tpcb, http_conn_t *conn,
+                           const char *status, const char *content_type,
+                           const char *body, uint32_t body_len) {
+    // Build HTTP response header
+    char hdr[256];
+    int hdr_len = snprintf(hdr, sizeof(hdr),
+                           "HTTP/1.1 %s\r\n"
+                           "Content-Type: %s\r\n"
+                           "Content-Length: %lu\r\n"
+                           "Connection: close\r\n"
+                           "Access-Control-Allow-Origin: *\r\n"
+                           "\r\n",
+                           status, content_type,
+                           (unsigned long)body_len);
+
+    conn->phase = CONN_DONE;
+
+    // Send header
+    tcp_write(tpcb, hdr, (u16_t)hdr_len, TCP_WRITE_FLAG_COPY);
+
+    // Send body (may need multiple writes for large bodies, but our
+    // responses are small enough to fit in a single TCP segment)
+    if (body_len > 0) {
+        tcp_write(tpcb, body, (u16_t)body_len, TCP_WRITE_FLAG_COPY);
+    }
+
+    tcp_output(tpcb);
+}
+
+static void send_json(struct tcp_pcb *tpcb, http_conn_t *conn,
+                       const char *status, const char *json) {
+    send_response(tpcb, conn, status, "application/json",
+                  json, (uint32_t)strlen(json));
+}

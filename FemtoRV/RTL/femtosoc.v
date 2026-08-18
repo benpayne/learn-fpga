@@ -28,6 +28,10 @@
 `include "DEVICES/Interrupt_bits.v" // Interrupt controller
 `include "DEVICES/PS2Decoder.v" // PS2 keyboard decoder
 
+`ifdef NRV_IO_SPI_LOADER
+`include "DEVICES/spi_slave_loader.v"
+`endif
+
 `ifdef NRV_IO_SDRAM
 `include "SDRAM/muchtoremember_burst.v"
 `include "SDRAM/video_fetch_engine.v"
@@ -164,6 +168,15 @@ module femtosoc(
    input ps2_clk,
    input ps2_data,
 `endif
+`ifdef NRV_IO_SPI_LOADER
+   input  wire spi_slave_clk,
+   input  wire spi_slave_mosi,
+   output wire spi_slave_miso,
+   input  wire spi_slave_cs_n,
+   output wire pico_ready,
+   input  wire fpga_reset_n,
+   output wire cmd_irq,
+`endif
    input pclk
 );
 
@@ -233,18 +246,30 @@ module femtosoc(
 `endif   
   wire       reset = &reset_cnt;
 
-/* verilator lint_off WIDTH */   
+/* verilator lint_off WIDTH */
+`ifdef NRV_IO_SPI_LOADER
+ `ifdef NRV_NEGATIVE_RESET
+   // Both RESET and fpga_reset_n are active-low; AND keeps combined low if either is asserted
+   wire combined_reset_in = RESET & fpga_reset_n;
+ `else
+   // RESET is active-high; fpga_reset_n is active-low; OR normalises both to active-high
+   wire combined_reset_in = RESET | ~fpga_reset_n;
+ `endif
+`else
+   wire combined_reset_in = RESET;
+`endif
+
 `ifdef NRV_NEGATIVE_RESET
-   always @(posedge clk,negedge RESET) begin
-      if(!RESET) begin
+   always @(posedge clk,negedge combined_reset_in) begin
+      if(!combined_reset_in) begin
 	 reset_cnt <= 0;
       end else begin
 	 reset_cnt <= reset_cnt + !reset;
       end
    end
 `else
-   always @(posedge clk,posedge RESET) begin
-      if(RESET) begin
+   always @(posedge clk,posedge combined_reset_in) begin
+      if(combined_reset_in) begin
 	 reset_cnt <= 0;
       end else begin
 	 reset_cnt <= reset_cnt + !reset;
@@ -334,6 +359,12 @@ module femtosoc(
    parameter mem_address_is_vram = 1'b0;
 `endif
 
+`ifdef NRV_IO_SPI_LOADER
+   wire mem_address_is_boot_ram = mem_address_is_ram && !mem_address[20];
+`else
+   wire mem_address_is_boot_ram = mem_address_is_ram;
+`endif
+
    wire [19:0] ram_word_address = mem_address[21:2];
 
 // Using the 128 KBytes of SPRAM (single-ported RAM) embedded in the Ice40 UP5K   
@@ -367,17 +398,101 @@ module femtosoc(
    // masked writes, amazing ...)
    /* verilator lint_off WIDTH */
    always @(posedge clk) begin
-      if(mem_address_is_ram && !mem_address_is_vram) begin
+      if(mem_address_is_boot_ram && !mem_address_is_vram) begin
 	 if(mem_wmask[0]) RAM[ram_word_address][ 7:0 ] <= mem_wdata[ 7:0 ];
 	 if(mem_wmask[1]) RAM[ram_word_address][15:8 ] <= mem_wdata[15:8 ];
 	 if(mem_wmask[2]) RAM[ram_word_address][23:16] <= mem_wdata[23:16];
-	 if(mem_wmask[3]) RAM[ram_word_address][31:24] <= mem_wdata[31:24];	 
-      end 
+	 if(mem_wmask[3]) RAM[ram_word_address][31:24] <= mem_wdata[31:24];
+      end
       ram_rdata <= RAM[ram_word_address];
    end
    /* verilator lint_on WIDTH */
 `endif
-   
+
+`ifdef NRV_IO_SPI_LOADER
+   // Shared BRAM for Pico ROM emulator — true dual-port.
+   // Size set by NRV_SHARED_BRAM_SIZE (bytes). Must be a multiple of 4.
+   //
+   // Pattern: single 32-bit wide memory with byte-level write enables on
+   // each port. Yosys maps this to DP16KD primitives with wrbe_separate.
+   // The (* no_rw_check *) attribute tells Yosys that simultaneous R/W to
+   // the same address is not a concern (matches DP16KD "NORMAL" write mode).
+   localparam SHARED_BRAM_WORDS = `NRV_SHARED_BRAM_SIZE / 4;
+   localparam SHARED_ADDR_W     = $clog2(SHARED_BRAM_WORDS);
+
+   (* no_rw_check *)
+   reg [31:0] shared_bram [0:SHARED_BRAM_WORDS-1];
+   reg [31:0] shared_rdata;
+   reg [31:0] spi_bram_rd_data_reg;
+
+   wire [SHARED_ADDR_W-1:0] shared_word_addr = mem_address[SHARED_ADDR_W+1:2];
+   wire mem_address_is_shared = mem_address_is_ram && mem_address[20];
+
+   // SPI slave BRAM Port B wires
+   wire [12:0] spi_bram_wr_addr;
+   wire [31:0] spi_bram_wr_data;
+   wire [ 3:0] spi_bram_wr_sel;
+   wire        spi_bram_wr_en;
+   wire [12:0] spi_bram_rd_addr;
+   wire [31:0] spi_bram_rd_data;
+
+   // DP16KD requires each port to share ONE address for reads and writes
+   // (srsw pattern). The SPI slave drives separate wr_addr and rd_addr,
+   // but is time-multiplexed (never reads and writes the same cycle), so
+   // we safely mux them into a single port address here.
+   wire [SHARED_ADDR_W-1:0] spi_port_addr =
+        spi_bram_wr_en ? spi_bram_wr_addr[SHARED_ADDR_W-1:0]
+                       : spi_bram_rd_addr[SHARED_ADDR_W-1:0];
+
+   // Port A: CPU memory bus (read/write, byte-enabled)
+   always @(posedge clk) begin
+      if(mem_address_is_shared && mem_wstrb) begin
+         if(mem_wmask[0]) shared_bram[shared_word_addr][ 7:0 ] <= mem_wdata[ 7:0 ];
+         if(mem_wmask[1]) shared_bram[shared_word_addr][15:8 ] <= mem_wdata[15:8 ];
+         if(mem_wmask[2]) shared_bram[shared_word_addr][23:16] <= mem_wdata[23:16];
+         if(mem_wmask[3]) shared_bram[shared_word_addr][31:24] <= mem_wdata[31:24];
+      end
+      shared_rdata <= shared_bram[shared_word_addr];
+   end
+
+   // Port B: SPI slave (read/write, byte-enabled, time-multiplexed)
+   always @(posedge clk) begin
+      if(spi_bram_wr_en) begin
+         if(spi_bram_wr_sel[0]) shared_bram[spi_port_addr][ 7:0 ] <= spi_bram_wr_data[ 7:0 ];
+         if(spi_bram_wr_sel[1]) shared_bram[spi_port_addr][15:8 ] <= spi_bram_wr_data[15:8 ];
+         if(spi_bram_wr_sel[2]) shared_bram[spi_port_addr][23:16] <= spi_bram_wr_data[23:16];
+         if(spi_bram_wr_sel[3]) shared_bram[spi_port_addr][31:24] <= spi_bram_wr_data[31:24];
+      end
+      spi_bram_rd_data_reg <= shared_bram[spi_port_addr];
+   end
+   assign spi_bram_rd_data = spi_bram_rd_data_reg;
+
+   // SPI slave IO register data
+   wire [31:0] spi_loader_rdata;
+
+   spi_slave_loader spi_loader(
+      .clk(clk),
+      .resetn(~reset),  // spi_slave_loader uses active-low reset; femtosoc 'reset' is active-high
+      .spi_clk_pin(spi_slave_clk),
+      .spi_mosi_pin(spi_slave_mosi),
+      .spi_miso_pin(spi_slave_miso),
+      .spi_cs_n_pin(spi_slave_cs_n),
+      .bram_addr(spi_bram_wr_addr),
+      .bram_wr_data(spi_bram_wr_data),
+      .bram_wr_sel(spi_bram_wr_sel),
+      .bram_wr_en(spi_bram_wr_en),
+      .bram_rd_addr(spi_bram_rd_addr),
+      .bram_rd_data(spi_bram_rd_data),
+      .ready_pin(pico_ready),
+      .cmd_irq_pin(cmd_irq),
+      .io_rstrb(io_rstrb),
+      .io_wstrb(io_wstrb),
+      .io_sel(io_word_address[IO_SPI_LOADER_bit]),
+      .io_wdata(io_wdata),
+      .io_rdata(spi_loader_rdata)
+   );
+`endif
+
 `ifdef NRV_IO_FGA
    wire [31:0] FGA_rdata;
    FGA graphic_adapter(
@@ -552,11 +667,24 @@ module femtosoc(
 		      mapped_spi_flash_rdata;
 `else
  `ifdef NRV_IO_SDRAM
+  `ifdef NRV_IO_SPI_LOADER
+   assign mem_rdata = mem_address_is_io     ? io_rdata :
+                      mem_address_is_sdram  ? sdram_rdata :
+                      mem_address_is_shared ? shared_rdata :
+                      ram_rdata;
+  `else
    assign mem_rdata = mem_address_is_io    ? io_rdata :
                       mem_address_is_sdram ? sdram_rdata :
                       ram_rdata;
+  `endif
  `else
+  `ifdef NRV_IO_SPI_LOADER
+   assign mem_rdata = mem_address_is_io     ? io_rdata :
+                      mem_address_is_shared ? shared_rdata :
+                      ram_rdata;
+  `else
    assign mem_rdata = mem_address_is_io ? io_rdata : ram_rdata;
+  `endif
  `endif
 `endif   
    
@@ -1047,6 +1175,9 @@ always @(posedge clk) begin
 `endif
 `ifdef NRV_IO_SYNTH
 	    | synth_rdata
+`endif
+`ifdef NRV_IO_SPI_LOADER
+	    | spi_loader_rdata
 `endif
 	    ;
 end

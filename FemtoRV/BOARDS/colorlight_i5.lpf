@@ -267,3 +267,21 @@ IOBUF  PORT "i2s_din"   IO_TYPE=LVCMOS33 DRIVE=4;
 IOBUF  PORT "i2s_bclk"  IO_TYPE=LVCMOS33 DRIVE=4;
 IOBUF  PORT "i2s_lrck"  IO_TYPE=LVCMOS33 DRIVE=4;
 
+# Pico W ROM Emulator (P3 connector) #############################
+
+LOCATE COMP "spi_slave_clk"  SITE "D1";  # SPI clock from Pico
+LOCATE COMP "spi_slave_mosi" SITE "C1";  # SPI data from Pico
+LOCATE COMP "spi_slave_miso" SITE "C2";  # SPI data to Pico
+LOCATE COMP "spi_slave_cs_n" SITE "E3";  # SPI chip select, active low
+LOCATE COMP "pico_ready"     SITE "E2";  # FPGA output to Pico: boot stub running
+LOCATE COMP "fpga_reset_n"   SITE "D2";  # Pico output to FPGA: active-low reset
+LOCATE COMP "cmd_irq"        SITE "B1";  # FPGA output to Pico: CPU has command ready
+
+IOBUF PORT "spi_slave_clk"  PULLMODE=NONE IO_TYPE=LVCMOS33 DRIVE=4;
+IOBUF PORT "spi_slave_mosi" PULLMODE=NONE IO_TYPE=LVCMOS33 DRIVE=4;
+IOBUF PORT "spi_slave_miso" PULLMODE=NONE IO_TYPE=LVCMOS33 DRIVE=4;
+IOBUF PORT "spi_slave_cs_n" PULLMODE=NONE IO_TYPE=LVCMOS33 DRIVE=4;
+IOBUF PORT "pico_ready"     PULLMODE=NONE IO_TYPE=LVCMOS33 DRIVE=4;
+IOBUF PORT "fpga_reset_n"   PULLMODE=UP   IO_TYPE=LVCMOS33 DRIVE=4;
+IOBUF PORT "cmd_irq"        PULLMODE=NONE IO_TYPE=LVCMOS33 DRIVE=4;
+

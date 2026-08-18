@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pico ROM Emulator</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#1a1a2e;color:#e0e0e0;font-family:'Courier New',monospace;font-size:14px;padding:16px;max-width:640px;margin:0 auto}
+h1{color:#0af;font-size:20px;margin-bottom:16px;border-bottom:1px solid #333;padding-bottom:8px}
+h2{color:#888;font-size:13px;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px}
+.panel{background:#16213e;border:1px solid #333;border-radius:6px;padding:12px;margin-bottom:12px}
+.status-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px}
+.status-grid .label{color:#888}
+.status-grid .value{color:#e0e0e0;text-align:right}
+.indicator{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle}
+.ind-green{background:#0f0}
+.ind-yellow{background:#ff0}
+.ind-red{background:#f33}
+.ind-gray{background:#666}
+.fpga-state{font-weight:bold}
+.state-running{color:#0f0}
+.state-booting{color:#ff0}
+.state-error{color:#f33}
+.state-disconnected{color:#666}
+#drop-zone,#file-drop-zone{border:2px dashed #444;border-radius:6px;padding:24px;text-align:center;cursor:pointer;transition:border-color .2s,background .2s}
+#drop-zone.dragover,#file-drop-zone.dragover{border-color:#0af;background:rgba(0,170,255,.08)}
+#drop-zone.has-file{border-color:#0a0;border-style:solid}
+#file-input,#file-input-gen{display:none}
+.file-info{margin-top:8px;color:#aaa;font-size:12px}
+.btn-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+button{background:#0a3d6e;color:#e0e0e0;border:1px solid #0af;border-radius:4px;padding:8px 16px;font-family:inherit;font-size:13px;cursor:pointer;transition:background .15s}
+button:hover{background:#0c4f8a}
+button:active{background:#083050}
+button:disabled{opacity:.4;cursor:not-allowed}
+.btn-danger{background:#5a1a1a;border-color:#f33}
+.btn-danger:hover{background:#722}
+.btn-combo{background:#1a4a1a;border-color:#0a0}
+.btn-combo:hover{background:#1a5a1a}
+.btn-sm{padding:4px 8px;font-size:12px}
+#msg{margin-top:8px;padding:8px;border-radius:4px;font-size:12px;display:none}
+#msg.ok,.msg.ok{display:block;background:#0a2a0a;border:1px solid #0a0;color:#0f0}
+#msg.err,.msg.err{display:block;background:#2a0a0a;border:1px solid #f33;color:#f66}
+#msg.info,.msg.info{display:block;background:#0a1a3a;border:1px solid #0af;color:#6cf}
+#msg.warn,.msg.warn{display:block;background:#2a1a0a;border:1px solid #fa0;color:#fc6}
+.msg{margin-top:8px;padding:8px;border-radius:4px;font-size:12px;display:none}
+.progress{width:100%;height:4px;background:#333;border-radius:2px;margin-top:8px;display:none}
+.progress-bar{height:100%;background:#0af;border-radius:2px;width:0;transition:width .3s}
+footer{margin-top:16px;text-align:center;color:#444;font-size:11px}
+
+/* Serial console */
+#term{background:#000;color:#0f0;font-family:'Courier New',monospace;font-size:12px;padding:8px;border:1px solid #333;border-radius:4px;height:240px;overflow-y:auto;white-space:pre-wrap;word-break:break-all}
+.term-row{display:flex;gap:8px;margin-top:8px}
+.term-row input{flex:1;background:#0b0b1a;color:#0f0;border:1px solid #333;border-radius:4px;padding:6px 8px;font-family:inherit;font-size:13px}
+.term-row input:focus{outline:none;border-color:#0af}
+
+/* File manager */
+.file-table{width:100%;border-collapse:collapse;margin-top:4px;font-size:12px}
+.file-table th,.file-table td{padding:6px 8px;text-align:left;border-bottom:1px solid #222}
+.file-table th{color:#888;font-weight:normal;text-transform:uppercase;letter-spacing:1px;font-size:11px}
+.file-table td.col-size{text-align:right;color:#aaa;width:80px}
+.file-table td.col-act{text-align:right;width:80px}
+.file-table tr:hover td{background:#1a2a4a}
+.file-empty{color:#666;text-align:center;padding:16px;font-style:italic}
+.file-footer{margin-top:8px;color:#888;font-size:11px;display:flex;justify-content:space-between}
+
+/* Config */
+.config-form{display:grid;grid-template-columns:1fr 2fr;gap:8px 12px;align-items:center}
+.config-form label{color:#888;font-size:12px}
+.config-form input{background:#0b0b1a;color:#e0e0e0;border:1px solid #333;border-radius:4px;padding:6px 8px;font-family:inherit;font-size:13px;width:100%}
+.config-form input:focus{outline:none;border-color:#0af}
+</style>
+</head>
+<body>
+<h1>Pico ROM Emulator</h1>
+
+<div class="panel" id="status-panel">
+<h2>Status</h2>
+<div class="status-grid">
+<span class="label">FPGA</span>
+<span class="value" id="s-fpga"><span class="indicator ind-gray"></span><span class="fpga-state state-disconnected">--</span></span>
+<span class="label">Firmware</span>
+<span class="value" id="s-fw">--</span>
+<span class="label">Size</span>
+<span class="value" id="s-size">--</span>
+<span class="label">Uptime</span>
+<span class="value" id="s-uptime">--</span>
+<span class="label">WiFi RSSI</span>
+<span class="value" id="s-rssi">--</span>
+<span class="label">SD Card</span>
+<span class="value" id="s-sd">--</span>
+<span class="label">FPGA Ready</span>
+<span class="value" id="s-ready">--</span>
+</div>
+</div>
+
+<div class="panel">
+<h2>Firmware Upload</h2>
+<div id="drop-zone" tabindex="0">
+<div>Drop .bin file here or click to browse</div>
+<div class="file-info" id="file-info"></div>
+</div>
+<input type="file" id="file-input" accept=".bin">
+<div class="progress" id="progress"><div class="progress-bar" id="progress-bar"></div></div>
+<div class="btn-row">
+<button id="btn-upload" disabled>Upload Firmware</button>
+<button id="btn-upload-reset" class="btn-combo" disabled>Upload &amp; Reboot</button>
+</div>
+<div id="msg"></div>
+</div>
+
+<div class="panel">
+<h2>Reset Controls</h2>
+<div class="btn-row">
+<button id="btn-reset-reload" class="btn-danger">Reset &amp; Reload</button>
+<button id="btn-reset-only" class="btn-danger">Reset Only</button>
+</div>
+</div>
+
+<div class="panel">
+<h2>Files on Pico SD card (/bin/)</h2>
+<table class="file-table" id="file-table">
+<thead><tr><th>Name</th><th class="col-size">Size</th><th class="col-act">Actions</th></tr></thead>
+<tbody id="file-tbody"><tr><td colspan="3" class="file-empty">Loading...</td></tr></tbody>
+</table>
+<div class="file-footer">
+<span id="file-stats">&mdash;</span>
+<span><button id="btn-file-refresh" class="btn-sm">Refresh</button></span>
+</div>
+<div id="file-drop-zone" tabindex="0" style="margin-top:12px">
+<div>Drop file here or click to upload to /bin/</div>
+<div class="file-info" id="file-info-gen"></div>
+</div>
+<input type="file" id="file-input-gen">
+<div class="progress" id="file-progress"><div class="progress-bar" id="file-progress-bar"></div></div>
+<div id="file-msg" class="msg"></div>
+</div>
+
+<div class="panel">
+<h2>Serial Console</h2>
+<div id="term"></div>
+<div class="term-row">
+<input type="text" id="term-input" placeholder="Type and press Enter to send" autocomplete="off">
+<button id="btn-term-send">Send</button>
+<button id="btn-term-clear">Clear</button>
+</div>
+</div>
+
+<div class="panel">
+<h2>Configuration</h2>
+<div class="config-form">
+<label for="cfg-host">Hostname</label>
+<input type="text" id="cfg-host" autocomplete="off">
+<label for="cfg-ssid">WiFi SSID</label>
+<input type="text" id="cfg-ssid" autocomplete="off">
+<label for="cfg-pass">WiFi Password</label>
+<input type="password" id="cfg-pass" placeholder="****** - unchanged if blank" autocomplete="new-password">
+<label for="cfg-fw">Default firmware</label>
+<input type="text" id="cfg-fw" autocomplete="off">
+</div>
+<div class="btn-row">
+<button id="btn-cfg-save">Save</button>
+</div>
+<div id="cfg-msg" class="msg"></div>
+</div>
+
+<footer>Pico ROM Emulator &mdash; Dev Tool</footer>
+
+<script>
+(function(){
+  var statusTimer = null;
+  var selectedFile = null;
+  var busy = false;
+
+  // --- Status polling ---
+  function fetchStatus(){
+    fetch('/status').then(function(r){return r.json()}).then(function(d){
+      updateStatus(d);
+    }).catch(function(){
+      setFpgaState('disconnected','--');
+    });
+  }
+
+  function updateStatus(d){
+    var state = d.fpga_state || 'unknown';
+    var cls = 'disconnected';
+    if(state==='running') cls='running';
+    else if(state==='booting') cls='booting';
+    else if(state==='error') cls='error';
+    setFpgaState(cls, state);
+
+    el('s-fw').textContent = d.fw_name || '--';
+    el('s-size').textContent = d.fw_size ? fmtSize(d.fw_size) : '--';
+    el('s-uptime').textContent = d.uptime != null ? fmtUptime(d.uptime) : '--';
+    el('s-rssi').textContent = d.rssi != null ? d.rssi + ' dBm' : '--';
+    el('s-sd').textContent = d.sd_present ? 'Yes' : 'No';
+    el('s-ready').textContent = d.fpga_ready ? 'Yes' : 'No';
+  }
+
+  function setFpgaState(cls, text){
+    var indCls = 'ind-gray';
+    if(cls==='running') indCls='ind-green';
+    else if(cls==='booting') indCls='ind-yellow';
+    else if(cls==='error') indCls='ind-red';
+    el('s-fpga').innerHTML = '<span class="indicator '+indCls+'"></span><span class="fpga-state state-'+cls+'">'+esc(text)+'</span>';
+  }
+
+  // --- Firmware file handling ---
+  var dropZone = el('drop-zone');
+  var fileInput = el('file-input');
+
+  dropZone.addEventListener('click', function(){fileInput.click()});
+  dropZone.addEventListener('keydown', function(e){if(e.key==='Enter'||e.key===' ')fileInput.click()});
+
+  dropZone.addEventListener('dragover', function(e){e.preventDefault();dropZone.classList.add('dragover')});
+  dropZone.addEventListener('dragleave', function(){dropZone.classList.remove('dragover')});
+  dropZone.addEventListener('drop', function(e){
+    e.preventDefault();
+    dropZone.classList.remove('dragover');
+    if(e.dataTransfer.files.length) selectFile(e.dataTransfer.files[0]);
+  });
+
+  fileInput.addEventListener('change', function(){
+    if(fileInput.files.length) selectFile(fileInput.files[0]);
+  });
+
+  function selectFile(f){
+    if(!f.name.endsWith('.bin')){
+      showMsg('err','Only .bin files accepted');
+      return;
+    }
+    selectedFile = f;
+    el('file-info').textContent = f.name + ' (' + fmtSize(f.size) + ')';
+    dropZone.classList.add('has-file');
+    el('btn-upload').disabled = false;
+    el('btn-upload-reset').disabled = false;
+    hideMsg();
+  }
+
+  // --- Firmware upload ---
+  function doUpload(cb){
+    if(!selectedFile||busy) return;
+    busy = true;
+    setBusy(true);
+    showMsg('info','Uploading...');
+    showProgress(true);
+    setProgress(0);
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST','/upload/fw',true);
+    xhr.setRequestHeader('X-Filename', selectedFile.name);
+    xhr.upload.onprogress = function(e){
+      if(e.lengthComputable) setProgress(Math.round(e.loaded/e.total*100));
+    };
+    xhr.onload = function(){
+      showProgress(false);
+      if(xhr.status===200){
+        showMsg('ok','Upload complete');
+        if(cb) cb();
+        else{ busy=false; setBusy(false); }
+      } else {
+        showMsg('err','Upload failed: '+xhr.status+' '+xhr.statusText);
+        busy=false; setBusy(false);
+      }
+    };
+    xhr.onerror = function(){
+      showProgress(false);
+      showMsg('err','Upload failed: network error');
+      busy=false; setBusy(false);
+    };
+    xhr.send(selectedFile);
+  }
+
+  el('btn-upload').addEventListener('click', function(){ doUpload(null); });
+
+  el('btn-upload-reset').addEventListener('click', function(){
+    if(!confirm('Upload firmware and reboot FPGA?')) return;
+    doUpload(function(){
+      showMsg('info','Resetting FPGA...');
+      doReset(true, function(){
+        busy=false; setBusy(false);
+      });
+    });
+  });
+
+  // --- Reset ---
+  function doReset(reload, cb){
+    fetch('/reset',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({reload:!!reload})
+    }).then(function(r){
+      if(r.ok) showMsg('ok', reload?'Reset & reload sent':'Reset sent');
+      else showMsg('err','Reset failed: '+r.status);
+      if(cb) cb();
+    }).catch(function(){
+      showMsg('err','Reset failed: network error');
+      if(cb) cb();
+    });
+  }
+
+  el('btn-reset-reload').addEventListener('click', function(){
+    if(!confirm('Reset FPGA and reload firmware?')) return;
+    doReset(true);
+  });
+
+  el('btn-reset-only').addEventListener('click', function(){
+    if(!confirm('Reset FPGA?')) return;
+    doReset(false);
+  });
+
+  // --- File manager ---
+  var fileTimer = null;
+
+  function fetchFiles(){
+    fetch('/files').then(function(r){return r.json()}).then(function(d){
+      renderFiles(d);
+    }).catch(function(){
+      renderFiles(null);
+    });
+  }
+
+  function renderFiles(d){
+    var tbody = el('file-tbody');
+    var stats = el('file-stats');
+    // Clear tbody
+    while(tbody.firstChild) tbody.removeChild(tbody.firstChild);
+
+    if(!d || !d.files || !d.files.length){
+      var tr = document.createElement('tr');
+      var td = document.createElement('td');
+      td.colSpan = 3;
+      td.className = 'file-empty';
+      td.textContent = d ? 'No files' : 'Unable to load files';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      stats.textContent = '0 files';
+      return;
+    }
+
+    var total = 0;
+    d.files.forEach(function(f){
+      total += (f.size|0);
+      var tr = document.createElement('tr');
+      var tdName = document.createElement('td');
+      tdName.textContent = f.name;
+      var tdSize = document.createElement('td');
+      tdSize.className = 'col-size';
+      tdSize.textContent = fmtSize(f.size|0);
+      var tdAct = document.createElement('td');
+      tdAct.className = 'col-act';
+      var btn = document.createElement('button');
+      btn.className = 'btn-sm btn-danger';
+      btn.textContent = 'Delete';
+      btn.addEventListener('click', function(){ deleteFile(f.name); });
+      tdAct.appendChild(btn);
+      tr.appendChild(tdName);
+      tr.appendChild(tdSize);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+    stats.textContent = d.files.length + ' files, ' + fmtSize(total) + ' total';
+  }
+
+  function deleteFile(name){
+    if(!confirm('Delete '+name+'?')) return;
+    fetch('/files/'+encodeURIComponent(name), {method:'DELETE'}).then(function(r){
+      if(r.ok){
+        showFileMsg('ok','Deleted '+name);
+        fetchFiles();
+      } else {
+        showFileMsg('err','Delete failed: '+r.status);
+      }
+    }).catch(function(){
+      showFileMsg('err','Delete failed: network error');
+    });
+  }
+
+  el('btn-file-refresh').addEventListener('click', fetchFiles);
+
+  // General file upload
+  var fileDropZone = el('file-drop-zone');
+  var fileInputGen = el('file-input-gen');
+
+  fileDropZone.addEventListener('click', function(){fileInputGen.click()});
+  fileDropZone.addEventListener('keydown', function(e){if(e.key==='Enter'||e.key===' ')fileInputGen.click()});
+  fileDropZone.addEventListener('dragover', function(e){e.preventDefault();fileDropZone.classList.add('dragover')});
+  fileDropZone.addEventListener('dragleave', function(){fileDropZone.classList.remove('dragover')});
+  fileDropZone.addEventListener('drop', function(e){
+    e.preventDefault();
+    fileDropZone.classList.remove('dragover');
+    if(e.dataTransfer.files.length) uploadGenFile(e.dataTransfer.files[0]);
+  });
+  fileInputGen.addEventListener('change', function(){
+    if(fileInputGen.files.length) uploadGenFile(fileInputGen.files[0]);
+  });
+
+  function uploadGenFile(f){
+    el('file-info-gen').textContent = f.name + ' (' + fmtSize(f.size) + ')';
+    showFileMsg('info','Uploading '+f.name+'...');
+    showFileProgress(true);
+    setFileProgress(0);
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST','/upload/file',true);
+    xhr.setRequestHeader('X-Filename', f.name);
+    xhr.upload.onprogress = function(e){
+      if(e.lengthComputable) setFileProgress(Math.round(e.loaded/e.total*100));
+    };
+    xhr.onload = function(){
+      showFileProgress(false);
+      if(xhr.status===200){
+        showFileMsg('ok','Uploaded '+f.name);
+        fetchFiles();
+      } else {
+        showFileMsg('err','Upload failed: '+xhr.status);
+      }
+      fileInputGen.value = '';
+    };
+    xhr.onerror = function(){
+      showFileProgress(false);
+      showFileMsg('err','Upload failed: network error');
+      fileInputGen.value = '';
+    };
+    xhr.send(f);
+  }
+
+  function showFileMsg(cls, txt){
+    var m = el('file-msg');
+    m.className = 'msg ' + cls;
+    m.textContent = txt;
+  }
+  function showFileProgress(show){
+    el('file-progress').style.display = show?'block':'none';
+    if(!show) setFileProgress(0);
+  }
+  function setFileProgress(pct){ el('file-progress-bar').style.width = pct+'%'; }
+
+  // --- Serial console ---
+  var TERM_MAX = 4096; // 4KB scrollback
+  var termBuf = '';
+  var termEl = el('term');
+  var termTimer = null;
+
+  function sanitize(s){
+    // Strip control chars except \n, \r, \t
+    var out = '';
+    for(var i=0;i<s.length;i++){
+      var c = s.charCodeAt(i);
+      if(c===0x09 || c===0x0a || c===0x0d || c>=0x20){
+        out += s.charAt(i);
+      }
+    }
+    return out;
+  }
+
+  function termAppend(text){
+    if(!text) return;
+    var clean = sanitize(text);
+    termBuf += clean;
+    if(termBuf.length > TERM_MAX){
+      // drop oldest
+      termBuf = termBuf.slice(termBuf.length - TERM_MAX);
+      // Rebuild full display
+      while(termEl.firstChild) termEl.removeChild(termEl.firstChild);
+      termEl.appendChild(document.createTextNode(termBuf));
+    } else {
+      // Append text node to avoid XSS
+      termEl.appendChild(document.createTextNode(clean));
+    }
+    termEl.scrollTop = termEl.scrollHeight;
+  }
+
+  function fetchSerial(){
+    fetch('/serial').then(function(r){
+      var ct = r.headers.get('content-type') || '';
+      if(ct.indexOf('application/json') >= 0){
+        return r.json().then(function(d){ return d && d.text ? d.text : ''; });
+      }
+      return r.text();
+    }).then(function(t){
+      termAppend(t);
+    }).catch(function(){ /* silent */ });
+  }
+
+  function sendSerial(text){
+    if(!text) return;
+    fetch('/serial', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text: text})
+    }).catch(function(){ /* silent */ });
+  }
+
+  el('btn-term-send').addEventListener('click', function(){
+    var input = el('term-input');
+    var v = input.value;
+    if(v.length){
+      sendSerial(v + '\n');
+      input.value = '';
+    }
+    input.focus();
+  });
+
+  el('term-input').addEventListener('keydown', function(e){
+    if(e.key === 'Enter'){
+      e.preventDefault();
+      el('btn-term-send').click();
+    }
+  });
+
+  el('btn-term-clear').addEventListener('click', function(){
+    termBuf = '';
+    while(termEl.firstChild) termEl.removeChild(termEl.firstChild);
+  });
+
+  // --- Config ---
+  function fetchConfig(){
+    fetch('/config').then(function(r){return r.json()}).then(function(d){
+      if(!d) return;
+      el('cfg-host').value = d.hostname || '';
+      el('cfg-ssid').value = d.wifi_ssid || '';
+      el('cfg-pass').value = '';
+      el('cfg-fw').value = d.default_fw || 'current.bin';
+    }).catch(function(){ /* silent */ });
+  }
+
+  el('btn-cfg-save').addEventListener('click', function(){
+    var body = {
+      hostname: el('cfg-host').value,
+      wifi_ssid: el('cfg-ssid').value,
+      default_fw: el('cfg-fw').value
+    };
+    var pass = el('cfg-pass').value;
+    if(pass) body.wifi_pass = pass;
+
+    showCfgMsg('info','Saving...');
+    fetch('/config',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    }).then(function(r){
+      if(r.ok){
+        showCfgMsg('warn','Saved. Reboot required for changes to take effect.');
+        el('cfg-pass').value = '';
+      } else {
+        showCfgMsg('err','Save failed: '+r.status);
+      }
+    }).catch(function(){
+      showCfgMsg('err','Save failed: network error');
+    });
+  });
+
+  function showCfgMsg(cls, txt){
+    var m = el('cfg-msg');
+    m.className = 'msg ' + cls;
+    m.textContent = txt;
+  }
+
+  // --- Helpers ---
+  function el(id){return document.getElementById(id)}
+  function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML}
+
+  function fmtSize(b){
+    if(b<1024) return b+' B';
+    if(b<1048576) return (b/1024).toFixed(1)+' KB';
+    return (b/1048576).toFixed(1)+' MB';
+  }
+
+  function fmtUptime(s){
+    var h=Math.floor(s/3600);
+    var m=Math.floor((s%3600)/60);
+    var sec=s%60;
+    return (h?h+'h ':'')+(m?m+'m ':'')+sec+'s';
+  }
+
+  function showMsg(cls,txt){
+    var m=el('msg');
+    m.className=cls;
+    m.textContent=txt;
+  }
+  function hideMsg(){el('msg').className='';el('msg').style.display='none'}
+
+  function showProgress(show){
+    el('progress').style.display=show?'block':'none';
+    if(!show) setProgress(0);
+  }
+  function setProgress(pct){el('progress-bar').style.width=pct+'%'}
+
+  function setBusy(b){
+    el('btn-upload').disabled=b||!selectedFile;
+    el('btn-upload-reset').disabled=b||!selectedFile;
+    el('btn-reset-reload').disabled=b;
+    el('btn-reset-only').disabled=b;
+  }
+
+  // Start polling
+  fetchStatus();
+  statusTimer = setInterval(fetchStatus, 2000);
+  fetchFiles();
+  fileTimer = setInterval(fetchFiles, 5000);
+  fetchSerial();
+  termTimer = setInterval(fetchSerial, 500);
+  fetchConfig();
+})();
+</script>
+</body>
+</html>
