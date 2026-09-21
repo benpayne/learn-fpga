@@ -46,6 +46,24 @@
 static sd_emu_t   emu;
 static sd_slave_t slave;
 
+/*
+ * WiFi credentials, read by core1 and consumed by core0.
+ *
+ * FatFs here is built with FF_FS_REENTRANT = 0, so only one core may be inside
+ * it. Core1 owns the card, so it reads wifi.cfg during its own init — before
+ * the emulator starts — and core0 waits for the result rather than opening the
+ * file itself.
+ *
+ * A mutex would be the wrong tool. Blocking core1 while core0 held the card
+ * could underrun the PIO TX FIFO in the middle of a 512-byte payload, and
+ * rosco would silently read 0xFF as data. Late responses are safe in this
+ * design; late *payload* is not.
+ */
+static char wifi_ssid[64];
+static char wifi_password[64];
+static char wifi_hostname[64];
+static volatile bool wifi_cfg_ready = false;
+
 /* Set once core1 has the wire up, so core0 can report status without reaching
  * into core1's state. */
 static volatile bool slave_running = false;
@@ -71,6 +89,12 @@ static void core1_entry(void) {
         sd_print_dir("/");
         sd_print_dir("/rosco");
     }
+
+    /* Read wifi.cfg before the emulator starts, while core1 is the only user
+     * of the card, and hand it to core0. */
+    sd_read_wifi_config(wifi_ssid, wifi_password, wifi_hostname);
+    __sev();
+    wifi_cfg_ready = true;
 
     if (!sd_image_open()) {
         printf("[CORE1] no disk image at %s; rosco will see an empty card\n",
@@ -108,8 +132,19 @@ int main(void) {
 
     multicore_launch_core1(core1_entry);
 
-    if (!web_server_init()) {
+    /* Wait for core1 to hand over the credentials it read from the card.
+     * Bounded, because the emulator is the point of this firmware and must
+     * come up even if the card is missing entirely. */
+    absolute_time_t deadline = make_timeout_time_ms(15000);
+    while (!wifi_cfg_ready && !time_reached(deadline)) {
+        tight_loop_contents();
+    }
+    if (!wifi_cfg_ready) {
+        printf("[CORE0] core1 never reported WiFi config; skipping web UI\n");
+    } else if (!web_server_init(wifi_ssid, wifi_password, wifi_hostname)) {
         printf("[CORE0] WiFi init failed, running without web UI\n");
+        printf("[CORE0] The SD card emulator is unaffected and still "
+               "serving.\n");
     }
 
     serial_bridge_init();

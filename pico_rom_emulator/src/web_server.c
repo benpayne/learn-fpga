@@ -166,19 +166,24 @@ static void   upload_finish(struct tcp_pcb *tpcb, http_conn_t *conn);
 // WiFi initialization
 // ---------------------------------------------------------------------------
 
-bool web_server_init(void) {
-    char ssid[64]     = {0};
-    char password[64] = {0};
-    char hostname[64] = {0};
-
+bool web_server_init(const char *ssid, const char *password,
+                     const char *hostname) {
     boot_time = get_absolute_time();
 
-    // Read WiFi credentials from SD card
-    if (!sd_read_wifi_config(ssid, password, hostname)) {
-        printf("[WIFI] No wifi.cfg on SD card, using defaults\n");
-    }
-
+    /* The credentials were read by core1, which owns the SD card. Reading them
+     * here would mean two cores in FatFs at once (FF_FS_REENTRANT = 0). */
     printf("[WIFI] SSID: %s, hostname: %s\n", ssid, hostname);
+
+    if (ssid[0] == '\0' || strcmp(ssid, "CHANGEME") == 0) {
+        printf("[WIFI] No usable SSID. Create /wifi.cfg on the Pico's SD "
+               "card:\n");
+        printf("[WIFI]     ssid=YourNetwork\n");
+        printf("[WIFI]     password=YourPassword\n");
+        printf("[WIFI]     hostname=pico-rosco\n");
+        printf("[WIFI] The SD emulator runs regardless; only the web UI "
+               "needs this.\n");
+        return false;
+    }
 
     // Initialize CYW43 architecture (polling mode)
     if (cyw43_arch_init()) {
@@ -1110,6 +1115,13 @@ static void handle_get_config(struct tcp_pcb *tpcb, http_conn_t *conn) {
     char hostname[64] = {0};
     (void)password;  // intentionally not returned
 
+    /* HAZARD: this reads the SD card from core0 while core1 may be serving
+     * blocks from it, and FatFs is built with FF_FS_REENTRANT = 0. Reachable
+     * only when someone opens the config page, and harmless while rosco is
+     * idle, but it is a real race under load. Fixing it properly needs core0
+     * to request card access and core1 to grant it between transactions (the
+     * same bus-idle test sd_image_service() already uses for image swaps).
+     * Not done yet. See specs/006-rosco-sd-emulator/research.md. */
     sd_read_wifi_config(ssid, password, hostname);
 
     char esc_host[96], esc_ssid[96];
@@ -1153,6 +1165,13 @@ static void handle_post_config(struct tcp_pcb *tpcb, http_conn_t *conn) {
 
     // If any field was omitted, keep the existing value.
     char old_ssid[64] = {0}, old_pw[64] = {0}, old_host[64] = {0};
+    /* HAZARD: this reads the SD card from core0 while core1 may be serving
+     * blocks from it, and FatFs is built with FF_FS_REENTRANT = 0. Reachable
+     * only when someone opens the config page, and harmless while rosco is
+     * idle, but it is a real race under load. Fixing it properly needs core0
+     * to request card access and core1 to grant it between transactions (the
+     * same bus-idle test sd_image_service() already uses for image swaps).
+     * Not done yet. See specs/006-rosco-sd-emulator/research.md. */
     sd_read_wifi_config(old_ssid, old_pw, old_host);
     if (!have_host) strncpy(hostname, old_host, sizeof(hostname) - 1);
     if (!have_ssid) strncpy(ssid,     old_ssid, sizeof(ssid) - 1);

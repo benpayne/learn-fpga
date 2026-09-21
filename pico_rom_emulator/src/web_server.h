@@ -6,7 +6,10 @@
 // Initialize WiFi and start HTTP server on port 80
 // Reads wifi.cfg from SD card for credentials
 // Returns true on successful WiFi connection
-bool web_server_init(void);
+/* Credentials are passed in rather than read from the SD card here: FatFs is
+ * built with FF_FS_REENTRANT = 0 and core1 owns the card. See main.c. */
+bool web_server_init(const char *ssid, const char *password,
+                     const char *hostname);
 
 // Poll function -- must be called repeatedly from core 0 main loop
 // Handles CYW43 WiFi maintenance and HTTP request processing
