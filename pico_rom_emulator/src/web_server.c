@@ -10,6 +10,7 @@
 #include "web_server.h"
 #include "sd_storage.h"
 #include "sd_image.h"
+#include "img_disk.h"
 
 /* Provided by main.c: the emulator runs on core1 and core0 only reports it. */
 extern bool     rosco_sd_is_running(void);
@@ -92,6 +93,8 @@ typedef struct {
     bool         boundary_found;    // initial boundary located
     char         upload_path[96];   // target path on SD (/firmware/... or /bin/...)
     bool         upload_is_file;    // true: /upload/file (extract filename from part headers)
+    bool         upload_to_image;   // true: /image/upload — target is the disk image (drive 1)
+    bool         holds_card_lease;  // this connection borrowed the card from core1
     bool         upload_filename_resolved; // filename/target path resolved
 
     // Body accumulation (for small JSON bodies like /reset)
@@ -347,9 +350,14 @@ static err_t http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t
                     // No body expected
                     handle_request(tpcb, conn);
                 } else if (strcmp(conn->path, "/upload/fw") == 0 ||
-                           strcmp(conn->path, "/upload/file") == 0) {
+                           strcmp(conn->path, "/upload/file") == 0 ||
+                           strcmp(conn->path, "/image/upload") == 0) {
                     // Multipart upload -- stream to SD
-                    conn->upload_is_file = (strcmp(conn->path, "/upload/file") == 0);
+                    conn->upload_to_image =
+                        (strcmp(conn->path, "/image/upload") == 0);
+                    conn->upload_is_file =
+                        conn->upload_to_image ||
+                        (strcmp(conn->path, "/upload/file") == 0);
                     parse_multipart_boundary(conn);
                     upload_init(conn);
                     conn->phase = CONN_UPLOAD_STREAM;
@@ -556,7 +564,8 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
         } else if (strcmp(conn->path, "/config") == 0) {
             handle_post_config(tpcb, conn);
         } else if (strcmp(conn->path, "/upload/fw") == 0 ||
-                   strcmp(conn->path, "/upload/file") == 0) {
+                   strcmp(conn->path, "/upload/file") == 0 ||
+                   strcmp(conn->path, "/image/upload") == 0) {
             // Upload is handled via streaming, shouldn't reach here
             // unless content_length was 0
             send_json(tpcb, conn, "400 Bad Request",
@@ -619,6 +628,13 @@ static const char INDEX_HTML[] =
     "<tbody id=\"files\"><tr><td colspan=\"3\">Loading...</td></tr></tbody>"
     "</table>"
 
+    "<h2>Add a file to the image</h2>"
+    "<form id=\"up\" onsubmit=\"return upload(event)\">"
+    "<input type=\"file\" id=\"f\" name=\"file\">"
+    "<button class=\"btn\" type=\"submit\">Upload into image</button>"
+    "</form>"
+    "<div id=\"upmsg\" class=\"sub\"></div>"
+
     "<h2>Controls</h2>"
     "<button class=\"btn\" onclick=\"reloadImage()\">Reload image from card</button>"
     "<p class=\"sub\">Takes effect once rosco's chip select has been idle. "
@@ -659,6 +675,15 @@ static const char INDEX_HTML[] =
     "b.innerHTML=h;"
     "}).catch(()=>{document.getElementById('files').innerHTML="
     "'<tr><td colspan=3>Unable to load listing</td></tr>'})}"
+    "function upload(e){e.preventDefault();"
+    "var fi=document.getElementById('f');var m=document.getElementById('upmsg');"
+    "if(!fi.files.length){m.textContent='Choose a file first.';return false}"
+    "var fd=new FormData();fd.append('file',fi.files[0]);"
+    "m.textContent='Uploading '+fi.files[0].name+'...';"
+    "fetch('/image/upload',{method:'POST',body:fd}).then(r=>r.json())"
+    ".then(j=>{m.innerHTML='<div class=\"warn\">Written into the image. "
+    "Reset rosco before it will see it.</div>';files();st()})"
+    ".catch(()=>{m.textContent='Upload failed.'});return false}"
     "function reloadImage(){fetch('/reset',{method:'POST',"
     "headers:{'Content-Type':'application/json'},body:'{}'})"
     ".then(r=>r.json()).then(j=>{setTimeout(function(){st();files()},1200)})}"
@@ -912,11 +937,34 @@ static void upload_process_data(struct tcp_pcb *tpcb, http_conn_t *conn,
                         strncpy(filename, "unnamed.bin", sizeof(filename) - 1);
                         filename[sizeof(filename) - 1] = '\0';
                     }
+                    if (conn->upload_to_image) {
+                        /* Straight into the image: FatFs has it mounted as
+                         * drive 1, so the same write calls work — the path is
+                         * the only difference. But the card belongs to core1,
+                         * so it has to be borrowed first. */
+                        if (!conn->holds_card_lease) {
+                            if (!sd_image_lease_acquire(5000)) {
+                                printf("[HTTP] could not borrow the card from "
+                                       "core1; is rosco mid-read?\n");
+                                conn->upload_path[0] = '\0';
+                                goto upload_target_done;
+                            }
+                            conn->holds_card_lease = true;
+                        }
+                        snprintf(conn->upload_path, sizeof(conn->upload_path),
+                                 "%s/%s", IMG_DISK_PATH, filename);
+                        sd_write_file_start(conn->upload_path);
+                        conn->upload_filename_resolved = true;
+                        printf("[HTTP] Uploading into the image: %s\n",
+                               conn->upload_path);
+                        goto upload_target_done;
+                    }
                     snprintf(conn->upload_path, sizeof(conn->upload_path),
                              "%s%s", BIN_DIR, filename);
                     sd_write_file_start(conn->upload_path);
                     conn->upload_filename_resolved = true;
                     printf("[HTTP] Uploading to %s\n", conn->upload_path);
+                upload_target_done: ;
                 }
                 pos = (uint32_t)(hdr_end - (const char *)data) + 4;
                 conn->in_file_data = true;
@@ -972,6 +1020,15 @@ static void upload_process_data(struct tcp_pcb *tpcb, http_conn_t *conn,
 
 static void upload_finish(struct tcp_pcb *tpcb, http_conn_t *conn) {
     sd_write_file_finish();
+
+    if (conn->holds_card_lease) {
+        /* Rebuild the listing while we still hold the card, then hand it
+         * back. Core1 resumes serving rosco immediately after. */
+        sd_image_refresh_listing();
+        sd_image_lease_release();
+        conn->holds_card_lease = false;
+        printf("[HTTP] image updated; reset rosco for it to see the change\n");
+    }
 
     char json[192];
     if (conn->upload_is_file) {

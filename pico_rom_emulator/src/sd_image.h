@@ -56,6 +56,20 @@ bool sd_image_swap_pending(void);
 void sd_image_request_reload(void);
 
 /*
+ * Borrow the SD card from core1.
+ *
+ * Core1 owns the card; core0 must lease it before any FatFs call. The lease is
+ * granted only once rosco's chip select has gone idle. While it is held, block
+ * reads fail rather than returning stale data, so a rosco read in that window
+ * errors instead of being served 0xFF as if it were real data.
+ *
+ * Returns false if the lease was not granted within timeout_ms.
+ */
+bool sd_image_lease_acquire(uint32_t timeout_ms);
+void sd_image_lease_release(void);
+bool sd_image_lease_held(void);
+
+/*
  * Perform a requested swap if the bus is idle. Call from the same loop that
  * calls sd_slave_poll(); bus_busy is that loop's view of chip select.
  *

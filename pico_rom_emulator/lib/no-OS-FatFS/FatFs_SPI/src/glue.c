@@ -29,6 +29,17 @@ specific language governing permissions and limitations under the License.
 #include "my_debug.h"
 #include "sd_card.h"
 
+/* -- LOCAL MODIFICATION (feature 006) --------------------------------------
+ * Drive IMG_DISK_PDRV is not an SD card: it is the rosco disk image, mapped to
+ * a contiguous run of absolute sectors on drive 0. Routing it here lets FatFs
+ * mount the image as its own volume, so creating and deleting files inside it
+ * uses FatFs's FAT implementation rather than a hand-written one.
+ *
+ * img_disk_read/write call disk_read/disk_write on drive 0 directly, never
+ * f_read, so FatFs is not re-entered (it is built with FF_FS_REENTRANT = 0).
+ * -------------------------------------------------------------------------- */
+#include "img_disk.h"
+
 #define TRACE_PRINTF(fmt, args...)
 //#define TRACE_PRINTF printf  // task_printf
 
@@ -39,6 +50,9 @@ specific language governing permissions and limitations under the License.
 DSTATUS disk_status(BYTE pdrv /* Physical drive nmuber to identify the drive */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+    if (pdrv == IMG_DISK_PDRV) {
+        return img_disk_attached() ? 0 : STA_NOINIT;
+    }
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     sd_card_detect(p_sd);   // Fast: just a GPIO read
@@ -53,6 +67,10 @@ DSTATUS disk_initialize(
     BYTE pdrv /* Physical drive nmuber to identify the drive */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+
+    if (pdrv == IMG_DISK_PDRV) {
+        return img_disk_attached() ? 0 : STA_NOINIT;
+    }
 
     bool rc = sd_init_driver();
     if (!rc) return RES_NOTRDY;
@@ -96,6 +114,9 @@ DRESULT disk_read(BYTE pdrv,  /* Physical drive nmuber to identify the drive */
                   UINT count    /* Number of sectors to read */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+    if (pdrv == IMG_DISK_PDRV) {
+        return img_disk_read((uint32_t)sector, buff, count) ? RES_OK : RES_ERROR;
+    }
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     int rc = p_sd->read_blocks(p_sd, buff, sector, count);
@@ -114,6 +135,9 @@ DRESULT disk_write(BYTE pdrv, /* Physical drive nmuber to identify the drive */
                    UINT count        /* Number of sectors to write */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+    if (pdrv == IMG_DISK_PDRV) {
+        return img_disk_write((uint32_t)sector, buff, count) ? RES_OK : RES_ERROR;
+    }
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     int rc = p_sd->write_blocks(p_sd, buff, sector, count);
@@ -131,6 +155,23 @@ DRESULT disk_ioctl(BYTE pdrv, /* Physical drive nmuber (0..) */
                    void *buff /* Buffer to send/receive control data */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+    if (pdrv == IMG_DISK_PDRV) {
+        switch (cmd) {
+            case GET_SECTOR_COUNT:
+                *(LBA_t *)buff = (LBA_t)img_disk_block_count();
+                return img_disk_block_count() ? RES_OK : RES_ERROR;
+            case GET_SECTOR_SIZE:
+                *(WORD *)buff = 512;
+                return RES_OK;
+            case GET_BLOCK_SIZE:
+                *(DWORD *)buff = 1;   /* unknown erase granularity */
+                return RES_OK;
+            case CTRL_SYNC:
+                return RES_OK;        /* img_disk_write is synchronous */
+            default:
+                return RES_PARERR;
+        }
+    }
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     switch (cmd) {

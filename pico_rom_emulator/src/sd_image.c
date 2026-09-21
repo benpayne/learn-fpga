@@ -33,6 +33,7 @@
 #include "pico/stdlib.h"
 #include "ff.h"
 #include "sd_storage.h"
+#include "img_disk.h"
 
 /* How long the bus must be quiet before a swap is considered safe. rosco's
  * inter-command gaps are microseconds to low milliseconds; a quarter second is
@@ -40,12 +41,24 @@
 #define SWAP_IDLE_REQUIRED_MS 250u
 
 static bool     img_open = false;
-static FIL      img_file;
+static FATFS    img_fs;               /* the image mounted as FatFs drive 1 */
 static uint32_t img_blocks = 0;
 
-/* Position tracking, so sequential reads avoid a seek. UINT32_MAX means
- * "unknown", forcing a seek on the next access. */
-static uint32_t next_block = UINT32_MAX;
+/*
+ * Card lease.
+ *
+ * Core1 owns the SD card. When core0 needs it — to write an uploaded file into
+ * the image — it asks, and core1 hands over once rosco's chip select has been
+ * idle, then touches nothing until core0 gives it back.
+ *
+ * While core0 holds the lease, block reads fail, so a rosco read landing in
+ * that window errors out. That is the deliberate trade: the alternative is
+ * core1 stalling mid-payload, which would feed rosco 0xFF as data with no
+ * indication anything was wrong. An honest failure beats silent corruption,
+ * and uploads happen while rosco is idle anyway.
+ */
+static volatile bool lease_requested = false;
+static volatile bool lease_granted   = false;
 
 /* Single-block cache. */
 static uint8_t  cache_buf[512];
@@ -68,7 +81,6 @@ static fatdir_info_t  listing_info;
 /* ------------------------------------------------------------------ open */
 
 static void invalidate(void) {
-    next_block  = UINT32_MAX;
     cache_block = UINT32_MAX;
 }
 
@@ -81,54 +93,48 @@ bool sd_image_open(void) {
         return false;
     }
 
-    FRESULT fr = f_open(&img_file, SD_IMAGE_PATH, FA_READ);
-    if (fr != FR_OK) {
-        printf("[IMG] cannot open %s: %d\n", SD_IMAGE_PATH, (int)fr);
+    /* Resolve the image to absolute sectors so it can be a FatFs volume of its
+     * own without FatFs ever being re-entered. See img_disk.h. */
+    img_disk_status_t st = img_disk_attach(SD_IMAGE_PATH);
+    if (st != IMG_DISK_OK) {
+        printf("[IMG] cannot use %s: %s\n",
+               SD_IMAGE_PATH, img_disk_strerror(st));
+        if (st == IMG_DISK_ERR_FRAGMENTED) {
+            printf("[IMG] copy the image off the card and back on to make it "
+                   "contiguous.\n");
+        }
         return false;
     }
 
-    FSIZE_t size = f_size(&img_file);
-    if (size < 512) {
-        printf("[IMG] %s is too small (%llu bytes)\n",
-               SD_IMAGE_PATH, (unsigned long long)size);
-        f_close(&img_file);
-        return false;
-    }
-    if (size % 512u != 0) {
-        /* Refused rather than truncated: a short final block would be served
-         * as garbage and look like filesystem corruption to rosco, which is a
-         * miserable thing to debug from the other end of a 5V bus. */
-        printf("[IMG] %s is not a whole number of 512-byte blocks (%llu)\n",
-               SD_IMAGE_PATH, (unsigned long long)size);
-        f_close(&img_file);
-        return false;
-    }
+    img_blocks = img_disk_block_count();
 
-    img_blocks = (uint32_t)(size / 512u);
-
-    /* A CSD v2 can only express capacity in 512KB units, so sd_emu rounds down
-     * to that granularity. Refuse anything under 512KB outright — it would
-     * round to a zero-capacity card — and warn about a tail that will be
-     * unreachable, rather than letting the served size quietly disagree with
-     * the file on disk. */
     if (img_blocks < 1024u) {
-        printf("[IMG] %s is under 512KB (%u blocks); the SD capacity format "
-               "cannot express it\n", SD_IMAGE_PATH, img_blocks);
-        f_close(&img_file);
+        printf("[IMG] %s is under 512KB (%lu blocks); the SD capacity format "
+               "cannot express it\n", SD_IMAGE_PATH, (unsigned long)img_blocks);
+        img_disk_detach();
         img_blocks = 0;
         return false;
     }
     if (img_blocks % 1024u != 0u) {
-        printf("[IMG] warning: %s is not a multiple of 512KB; the last %u "
+        printf("[IMG] warning: %s is not a multiple of 512KB; the last %lu "
                "blocks will not be served\n",
-               SD_IMAGE_PATH, img_blocks % 1024u);
+               SD_IMAGE_PATH, (unsigned long)(img_blocks % 1024u));
     }
 
-    img_open   = true;
+    /* Mount the image itself. Failure is not fatal: rosco can still be served
+     * raw blocks, we just cannot list or modify the contents. */
+    FRESULT fr = f_mount(&img_fs, IMG_DISK_PATH, 1);
+    if (fr != FR_OK) {
+        printf("[IMG] image mounted for serving but its filesystem did not "
+               "mount (%d); contents cannot be listed or changed\n", (int)fr);
+    }
+
+    img_open = true;
     invalidate();
 
-    printf("[IMG] serving %s: %u blocks (%u KB)\n",
-           SD_IMAGE_PATH, img_blocks, img_blocks / 2u);
+    printf("[IMG] serving %s: %lu blocks (%lu KB)\n",
+           SD_IMAGE_PATH, (unsigned long)img_blocks,
+           (unsigned long)(img_blocks / 2u));
     return true;
 }
 
@@ -176,7 +182,8 @@ const fatdir_info_t *sd_image_get_info(void) {
 
 void sd_image_close(void) {
     if (img_open) {
-        f_close(&img_file);
+        f_unmount(IMG_DISK_PATH);
+        img_disk_detach();
         img_open   = false;
         img_blocks = 0;
         invalidate();
@@ -192,7 +199,7 @@ uint32_t sd_image_num_blocks(void) {
 bool sd_image_read_block(uint32_t block, uint8_t *dst, void *ctx) {
     (void)ctx;
 
-    if (!img_open || block >= img_blocks) {
+    if (!img_open || block >= img_blocks || lease_granted) {
         return false;
     }
 
@@ -203,29 +210,43 @@ bool sd_image_read_block(uint32_t block, uint8_t *dst, void *ctx) {
         return true;
     }
 
-    if (block != next_block) {
-        FRESULT fr = f_lseek(&img_file, (FSIZE_t)block * 512u);
-        if (fr != FR_OK) {
-            stats.read_errors++;
-            invalidate();
-            return false;
-        }
-        stats.seeks++;
-    }
-
-    UINT br = 0;
-    FRESULT fr = f_read(&img_file, cache_buf, 512, &br);
-    if (fr != FR_OK || br != 512) {
+    /* Straight to the SD driver. No f_read, no seek: img_disk turned the
+     * image into a flat run of sectors at attach time. */
+    if (!img_disk_read(block, cache_buf, 1)) {
         stats.read_errors++;
         invalidate();
         return false;
     }
 
     cache_block = block;
-    next_block  = block + 1u;
     memcpy(dst, cache_buf, 512);
     stats.blocks_served++;
     return true;
+}
+
+/* ----------------------------------------------------------- card lease */
+
+bool sd_image_lease_acquire(uint32_t timeout_ms) {
+    lease_requested = true;
+    absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+    while (!lease_granted) {
+        if (time_reached(deadline)) {
+            lease_requested = false;
+            return false;
+        }
+        tight_loop_contents();
+    }
+    return true;
+}
+
+void sd_image_lease_release(void) {
+    lease_requested = false;
+    lease_granted   = false;
+    invalidate();     /* core0 may have changed the image underneath us */
+}
+
+bool sd_image_lease_held(void) {
+    return lease_granted;
 }
 
 /* ------------------------------------------------------------------ swap */
@@ -253,6 +274,18 @@ void sd_image_request_reload(void) {
 }
 
 bool sd_image_service(bool bus_busy) {
+    /* Hand the card to core0 if it asked and rosco is quiet. Checked before
+     * the swap/reload work so an upload is not queued behind them. */
+    if (lease_requested && !lease_granted) {
+        if (!bus_busy) {
+            lease_granted = true;
+        }
+        return false;
+    }
+    if (lease_granted) {
+        return false;        /* core0 has the card; touch nothing */
+    }
+
     if (!swap_pending && !reload_pending) {
         return false;
     }

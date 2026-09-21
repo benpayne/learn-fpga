@@ -16,6 +16,10 @@ add_compile_options(-UNDEBUG)
 # Provides FAT32 + SD card (SPI) via the FatFs_SPI INTERFACE target.
 add_subdirectory(lib/no-OS-FatFS/FatFs_SPI build_fatfs)
 
+# glue.c routes FatFs drive 1 to the disk image (see src/img_disk.h), so the
+# vendored library needs our headers on its include path.
+target_include_directories(FatFs_SPI INTERFACE ${CMAKE_CURRENT_LIST_DIR}/src)
+
 add_executable(pico_rom_emulator
     src/main.c
     src/sd_storage.c
@@ -29,6 +33,7 @@ add_executable(pico_rom_emulator
     src/sd_slave.c
     src/sd_image.c
     src/fatdir.c
+    src/img_disk.c
 )
 
 # 006: PIO SPI-slave program for the rosco SD card emulator.
