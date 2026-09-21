@@ -722,6 +722,11 @@ static void handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn) {
 // ---------------------------------------------------------------------------
 
 static void handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    /* Core1 may be rebuilding the listing right now — the UI asks for it the
+     * instant an upload returns. Wait for the rebuild rather than serving a
+     * half-built directory. */
+    sd_image_listing_wait(2000);
+
     const fatdir_entry_t *entries = NULL;
     bool truncated = false;
     int n = sd_image_get_listing(&entries, &truncated);

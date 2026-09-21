@@ -68,6 +68,7 @@ static uint32_t cache_block = UINT32_MAX;
 static bool     swap_pending = false;
 static bool     reload_pending = false;
 static volatile bool listing_refresh_pending = false;
+static volatile bool listing_building = false;
 static uint32_t bus_idle_since_ms = 0;
 
 static sd_image_stats_t stats;
@@ -140,13 +141,25 @@ bool sd_image_open(void) {
 }
 
 void sd_image_refresh_listing(void) {
-    listing_count = 0;
+    /*
+     * listing_count is NOT cleared up front. Parsing reads the card and takes
+     * milliseconds, and core0 serves /image/files straight out of this cache —
+     * zeroing first meant a request arriving mid-rebuild saw an empty
+     * directory and the UI reported the image as empty right after an upload.
+     *
+     * The count is published only once the new listing is complete, and
+     * listing_building lets a reader wait for the rebuild instead of catching
+     * it halfway.
+     */
+    listing_building = true;
     listing_truncated = false;
     listing_status = 0;
     memset(&listing_info, 0, sizeof(listing_info));
 
     if (!img_open) {
         listing_status = FATDIR_ERR_READ;
+        listing_count = 0;
+        listing_building = false;
         return;
     }
 
@@ -154,6 +167,8 @@ void sd_image_refresh_listing(void) {
                              listing, SD_IMAGE_MAX_ENTRIES, &listing_info);
     if (n < 0) {
         listing_status = n;
+        listing_count = 0;
+        listing_building = false;
         printf("[IMG] could not read the image's directory: %s\n",
                fatdir_strerror(n));
         return;
@@ -161,6 +176,7 @@ void sd_image_refresh_listing(void) {
 
     listing_truncated = (n > SD_IMAGE_MAX_ENTRIES);
     listing_count = listing_truncated ? SD_IMAGE_MAX_ENTRIES : n;
+    listing_building = false;
 
     printf("[IMG] image contains %d entr%s (FAT%d)%s\n",
            n, n == 1 ? "y" : "ies", listing_info.fat_bits,
@@ -171,6 +187,21 @@ int sd_image_get_listing(const fatdir_entry_t **entries, bool *truncated) {
     if (entries)   *entries   = listing;
     if (truncated) *truncated = listing_truncated;
     return listing_count;
+}
+
+bool sd_image_listing_ready(void) {
+    return !listing_refresh_pending && !listing_building;
+}
+
+bool sd_image_listing_wait(uint32_t timeout_ms) {
+    absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+    while (!sd_image_listing_ready()) {
+        if (time_reached(deadline)) {
+            return false;
+        }
+        tight_loop_contents();
+    }
+    return true;
 }
 
 int sd_image_listing_status(void) {

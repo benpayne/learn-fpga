@@ -104,6 +104,15 @@ int  sd_image_get_listing(const fatdir_entry_t **entries, bool *truncated);
 /* Negative fatdir_status_t if the last parse failed, 0 otherwise. */
 int  sd_image_listing_status(void);
 
+/*
+ * True when no rebuild is pending or in progress. A rebuild reads the card and
+ * takes milliseconds, so a reader that does not wait can catch the listing
+ * half-built — which is what made the UI report an empty image immediately
+ * after an upload.
+ */
+bool sd_image_listing_ready(void);
+bool sd_image_listing_wait(uint32_t timeout_ms);
+
 /* Volume geometry from the last successful parse. */
 const fatdir_info_t *sd_image_get_info(void);
 
