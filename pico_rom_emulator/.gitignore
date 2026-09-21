@@ -3,3 +3,6 @@ build/
 
 # Host-built test harness binary (tools/sd_emu_test)
 tools/sd_emu_test/sd_emu_test
+
+# Disk images built by tools/image/mkimage.sh
+*.img

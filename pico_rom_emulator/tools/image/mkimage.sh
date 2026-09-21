@@ -21,14 +21,53 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-IMG="${1:?usage: mkimage.sh <image> <size-MB> [files...]}"
-SIZE_MB="${2:?usage: mkimage.sh <image> <size-MB> [files...]}"
+usage() {
+    cat >&2 <<USAGE
+usage: mkimage.sh <image> <size-MB> [files-or-dirs...]
+
+  <image>     output file, e.g. disk.img
+  <size-MB>   a plain integer number of megabytes: 64, not 64M and not 64MB
+  [files...]  copied into the root of the image; a directory is copied whole,
+              so use dir/* to copy its contents into the root instead
+
+examples:
+  mkimage.sh disk.img 64 /media/you/CARD/*
+  mkimage.sh disk.img 128 kernel.bin programs/
+USAGE
+    exit 1
+}
+
+[ "$#" -ge 2 ] || usage
+
+IMG="$1"
+SIZE_MB="$2"
 shift 2
 
-# The emulator advertises capacity through a CSD v2, whose granularity is
-# 512KB, so whole megabytes are always safe and anything else may lose a tail.
-if [ "$SIZE_MB" -lt 1 ]; then
-    echo "size must be at least 1 MB (a CSD v2 cannot express less than 512KB)" >&2
+# Validate before any arithmetic. Bash's $(( )) on a non-number produces a
+# cascade of "invalid arithmetic operator" and "unbound variable" noise that
+# says nothing about what the user actually got wrong — and "64M" instead of
+# "64" is an easy thing to type.
+case "$SIZE_MB" in
+    ''|*[!0-9]*)
+        echo "error: size must be a plain integer number of MB, got '$SIZE_MB'" >&2
+        echo "       use 64, not 64M or 64MB or 64mb" >&2
+        exit 1
+        ;;
+esac
+
+if [ -d "$IMG" ]; then
+    echo "error: '$IMG' is a directory — the image filename comes first," >&2
+    echo "       then the size: mkimage.sh <image> <size-MB> [files...]" >&2
+    exit 1
+fi
+
+# FAT16 needs the cluster count to land between 4085 and 65524. Below roughly
+# 4MB there is no cluster size that gets there and mformat drops to FAT12,
+# which fat_io_lib does not support — so the image would build cleanly and then
+# fail on rosco. Refuse it here instead.
+if [ "$SIZE_MB" -lt 4 ]; then
+    echo "error: ${SIZE_MB}MB is too small; below ~4MB the filesystem comes out" >&2
+    echo "       as FAT12, which rosco's fat_io_lib cannot read. Use 4 or more." >&2
     exit 1
 fi
 
@@ -41,8 +80,17 @@ PART_SECTORS=$(( TOTAL_SECTORS - PART_START ))
 # both are in the set rosco recognises explicitly.
 if [ "$SIZE_MB" -le 2048 ]; then
     PART_TYPE=0e
-    MFORMAT_FS=()
     FS_NAME="FAT16"
+
+    # Pick the smallest power-of-two cluster size that keeps the cluster count
+    # under the 65525 FAT32 threshold. Left to itself mformat will happily
+    # choose a cluster size that puts a small volume into FAT12 territory,
+    # which builds fine and then fails on rosco.
+    SEC_PER_CLUS=1
+    while [ $(( PART_SECTORS / SEC_PER_CLUS )) -ge 65525 ]; do
+        SEC_PER_CLUS=$(( SEC_PER_CLUS * 2 ))
+    done
+    MFORMAT_FS=(-c "$SEC_PER_CLUS")
 else
     PART_TYPE=0c
     MFORMAT_FS=(-F)
