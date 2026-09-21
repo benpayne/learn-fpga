@@ -89,6 +89,14 @@ bool sd_image_service(bool bus_busy);
 
 void sd_image_refresh_listing(void);
 
+/*
+ * Ask core1 to rebuild the listing. Use this from core0 after changing the
+ * image: calling sd_image_refresh_listing() directly would parse the image on
+ * the wrong core, and while the card lease is held every block read fails by
+ * design, so it would cache an empty directory.
+ */
+void sd_image_request_listing_refresh(void);
+
 /* Returns the entry count; *entries points at the cached array.
  * *truncated is set if the directory held more than SD_IMAGE_MAX_ENTRIES. */
 int  sd_image_get_listing(const fatdir_entry_t **entries, bool *truncated);

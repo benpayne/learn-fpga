@@ -1022,11 +1022,13 @@ static void upload_finish(struct tcp_pcb *tpcb, http_conn_t *conn) {
     sd_write_file_finish();
 
     if (conn->holds_card_lease) {
-        /* Rebuild the listing while we still hold the card, then hand it
-         * back. Core1 resumes serving rosco immediately after. */
-        sd_image_refresh_listing();
+        /* Hand the card back FIRST, then ask core1 to re-read the directory.
+         * Refreshing here would parse the image on core0, and worse, would do
+         * it while the lease is still held — block reads fail by design in
+         * that window, so the listing came back empty and cached that. */
         sd_image_lease_release();
         conn->holds_card_lease = false;
+        sd_image_request_listing_refresh();
         printf("[HTTP] image updated; reset rosco for it to see the change\n");
     }
 

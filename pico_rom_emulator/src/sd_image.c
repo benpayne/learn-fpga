@@ -67,6 +67,7 @@ static uint32_t cache_block = UINT32_MAX;
 /* Deferred swap state. */
 static bool     swap_pending = false;
 static bool     reload_pending = false;
+static volatile bool listing_refresh_pending = false;
 static uint32_t bus_idle_since_ms = 0;
 
 static sd_image_stats_t stats;
@@ -267,6 +268,10 @@ bool sd_image_swap_pending(void) {
     return swap_pending;
 }
 
+void sd_image_request_listing_refresh(void) {
+    listing_refresh_pending = true;
+}
+
 void sd_image_request_reload(void) {
     reload_pending = true;
     bus_idle_since_ms = to_ms_since_boot(get_absolute_time());
@@ -284,6 +289,13 @@ bool sd_image_service(bool bus_busy) {
     }
     if (lease_granted) {
         return false;        /* core0 has the card; touch nothing */
+    }
+
+    /* Cheapest pending job first: re-reading the directory needs no remount. */
+    if (listing_refresh_pending) {
+        listing_refresh_pending = false;
+        sd_image_refresh_listing();
+        return true;
     }
 
     if (!swap_pending && !reload_pending) {
