@@ -178,12 +178,46 @@ probe_done:
     printf("[SD] raw probe done.\n");
 }
 
+static const char *fresult_str(FRESULT fr) {
+    switch (fr) {
+    case FR_OK:             return "ok";
+    case FR_DISK_ERR:       return "low-level I/O error - card not responding";
+    case FR_NOT_READY:      return "drive not ready - card init failed";
+    case FR_NO_FILESYSTEM:  return "no FAT filesystem found";
+    case FR_INVALID_DRIVE:  return "invalid drive";
+    case FR_WRITE_PROTECTED:return "write protected";
+    default:                return "see ff.h FRESULT";
+    }
+}
+
+/* Printed after a failed probe. The failure modes below are the ones that
+ * actually happen during bring-up, in rough order of likelihood. */
+static void sd_diagnose_hint(void) {
+    printf("\n[SD] --- bring-up checklist ---\n");
+    printf("[SD] Wiring is NOT free choice: on SPI1 the RP2040 fixes the\n");
+    printf("[SD]   pin functions. GP10 can only be SCK, GP12 can only be\n");
+    printf("[SD]   MISO. Swapping those two is the classic mistake and\n");
+    printf("[SD]   looks exactly like an absent card.\n");
+    printf("[SD]     SCK=GP10  MOSI=GP11  MISO=GP12  CS=GP13\n");
+    printf("[SD] Power: a module with an AMS1117 regulator and a 74LVC125\n");
+    printf("[SD]   needs 5V in (Pico VBUS, pin 40). On 3.3V the regulator\n");
+    printf("[SD]   drops to ~2.2V, below the card's 2.7V minimum, and the\n");
+    printf("[SD]   card stays silent. A bare breakout with no regulator\n");
+    printf("[SD]   wants 3.3V and 5V will destroy it.\n");
+    printf("[SD] Read the probe output above:\n");
+    printf("[SD]   idle bytes all 0xFF + CMD0 NONE -> card unpowered, not\n");
+    printf("[SD]     clocked, or MISO not connected back to GP12\n");
+    printf("[SD]   idle bytes all 0x00             -> MISO stuck low; check\n");
+    printf("[SD]     for a wiring swap or a driver fighting the line\n");
+    printf("[SD]   CMD0 0x01 then ACMD41 never 0x00 -> card is alive and the\n");
+    printf("[SD]     wiring is good; an init/voltage issue, not wiring\n");
+    printf("[SD]   all commands fine but mount fails -> wiring is fine, the\n");
+    printf("[SD]     filesystem is not FAT16/FAT32/exFAT\n");
+    printf("[SD] ------------------------------\n\n");
+}
+
 bool sd_init(void) {
     if (sd_initialized) return true;
-
-    /* Raw probe disabled now that we know CMD0 works - it was interfering
-     * with the library's own init. Uncomment if you need to debug again. */
-    /* sd_raw_probe(); */
 
     sd_card_t *pSD = sd_get_by_num(0);
     if (!pSD) {
@@ -194,7 +228,16 @@ bool sd_init(void) {
     /* Mount the filesystem (opt=1 → mount immediately, fail fast) */
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
     if (fr != FR_OK) {
-        printf("[SD] f_mount failed: %d\n", (int)fr);
+        printf("[SD] f_mount failed: %d (%s)\n", (int)fr, fresult_str(fr));
+
+        /* The mount failed, so nothing is going to be disturbed by probing.
+         * The raw probe walks CMD0/CMD8/ACMD41 by hand and reports which one
+         * fails, which separates "no card is responding at all" (wiring or
+         * power) from "the card talks but the filesystem is wrong". It
+         * restores the pins afterwards, so a later retry is unaffected. */
+        sd_raw_probe();
+        sd_diagnose_hint();
+
         sd_initialized = false;
         return false;
     }
