@@ -1,0 +1,93 @@
+/*
+ * sd_emu.h — SD card (SPI mode) device-side state machine.
+ *
+ * Target host: rosco_m68k r1.23, MC68901 MFP, bit-banged SPI mode 0.
+ * See specs/006-rosco-sd-emulator/research.md for how every constant here
+ * was derived from rosco's own bbsd.c / mfp_gpio_spi.h.
+ *
+ * Deliberately free of any Pico SDK dependency: this is pure C so the
+ * protocol logic can be exercised on a host with tools/sd_emu_test before it
+ * ever meets real hardware. All transport lives in sd_slave.c.
+ *
+ * Model: bytes arrive one at a time from the wire (sd_emu_rx_byte) and the
+ * emulator queues bytes to send back (sd_emu_tx_pop). When nothing is queued
+ * the transport drives 0xFF, which is what an SD card does when idle or busy
+ * and exactly what rosco polls for.
+ */
+
+#ifndef SD_EMU_H
+#define SD_EMU_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Block reads are served through this callback so the backing store can be
+ * the Pico's own SD card, a RAM image, or flash, without sd_emu.c caring.
+ * Must fill 512 bytes. Return false for a read error (we then fail the
+ * command rather than serve stale data). */
+typedef bool (*sd_emu_read_block_fn)(uint32_t block, uint8_t *dst, void *ctx);
+
+/* Response bytes queued for the host. The largest single response is a data
+ * block: token + 512 + 2 CRC = 515. Rounded up, with room for an R1 or two
+ * still draining ahead of it. */
+#define SD_EMU_TXQ_SIZE 640
+
+typedef struct {
+    /* --- backing store --- */
+    sd_emu_read_block_fn read_block;
+    void               *read_ctx;
+    uint32_t            num_blocks;    /* capacity of the image, in 512B blocks */
+
+    /* --- card state --- */
+    bool     idle;          /* true until ACMD41 completes, mirrors R1 bit 0 */
+    bool     acmd_pending;  /* previous command was CMD55 */
+
+    /* --- command framing --- */
+    uint8_t  cmd[6];
+    uint8_t  cmd_len;       /* 0 = not currently collecting a command */
+
+    /* --- response queue --- */
+    uint8_t  txq[SD_EMU_TXQ_SIZE];
+    uint16_t txq_head;      /* next byte out */
+    uint16_t txq_tail;      /* next free slot */
+
+    /* --- diagnostics, cheap and worth having on hardware --- */
+    uint32_t stat_commands;
+    uint32_t stat_blocks_read;
+    uint32_t stat_read_errors;
+    uint32_t stat_unknown_cmds;
+    uint8_t  stat_last_cmd;
+} sd_emu_t;
+
+/* Set up the emulator over an image of num_blocks 512-byte blocks. */
+void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
+                 uint32_t num_blocks);
+
+/* Chip select went low: a transaction is starting. Card state (idle/ready)
+ * survives this; only per-transaction framing is cleared. */
+void sd_emu_cs_assert(sd_emu_t *e);
+
+/* Chip select went high: the host abandoned whatever was in flight. Drops any
+ * queued response — rosco deasserts CS the moment it has what it wanted, and
+ * anything still queued is stale by definition. */
+void sd_emu_cs_deassert(sd_emu_t *e);
+
+/* One byte clocked in from the host, CS low. */
+void sd_emu_rx_byte(sd_emu_t *e, uint8_t b);
+
+/* Next byte to clock out, or 0xFF when nothing is queued. */
+uint8_t sd_emu_tx_pop(sd_emu_t *e);
+
+/* True if a response byte is waiting. The transport can use this to decide
+ * whether to bother topping up a hardware FIFO. */
+bool sd_emu_tx_pending(const sd_emu_t *e);
+
+/* ---- SD protocol constants, as rosco's bbsd.c expects them ---- */
+
+#define SD_R1_READY            0x00
+#define SD_R1_IDLE             0x01
+#define SD_R1_ILLEGAL_COMMAND  0x04
+#define SD_TOKEN_BLOCK_START   0xFE
+#define SD_IDLE_BYTE           0xFF
+
+#endif /* SD_EMU_H */

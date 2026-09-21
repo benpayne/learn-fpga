@@ -1,2 +1,5 @@
 # CMake build tree (includes a vendored copy of the Pico SDK)
 build/
+
+# Host-built test harness binary (tools/sd_emu_test)
+tools/sd_emu_test/sd_emu_test

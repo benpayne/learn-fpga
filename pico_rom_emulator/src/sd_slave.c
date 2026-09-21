@@ -1,0 +1,121 @@
+/*
+ * sd_slave.c — PIO transport for the SD card emulator.
+ *
+ * The central design decision here: the PIO state machine runs ONLY while chip
+ * select is asserted.
+ *
+ * That falls out of two things rosco does. Its reset_card() clocks 10 bytes
+ * with CS *high*, which a card must ignore — holding the SM disabled ignores
+ * them for free. And a PIO `wait` cannot be interrupted, so a CS deassert
+ * landing mid-byte would otherwise leave the program parked on an edge that
+ * only the next transaction supplies, permanently off by some bits. Stopping
+ * and restarting the SM on each CS edge makes byte alignment automatic at the
+ * start of every transaction instead of something to reason about.
+ *
+ * CS is polled rather than interrupt-driven. This loop reacts within
+ * nanoseconds while rosco needs microseconds between asserting CS and its
+ * first clock edge (a 68k function call plus loop setup), so polling has
+ * margin to spare and avoids putting a handler on the wrong core.
+ */
+
+#include "sd_slave.h"
+
+#include "hardware/gpio.h"
+#include "sd_slave.pio.h"
+
+static void bus_release(sd_slave_t *s) {
+    /* Stop the SM first: pio_sm_set_consecutive_pindirs() works by executing an
+     * instruction on the SM, which would otherwise collide with the program. */
+    pio_sm_set_enabled(s->pio, s->sm, false);
+    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, false);
+    pio_sm_clear_fifos(s->pio, s->sm);
+}
+
+static void bus_acquire(sd_slave_t *s) {
+    pio_sm_set_enabled(s->pio, s->sm, false);
+    pio_sm_clear_fifos(s->pio, s->sm);
+    pio_sm_restart(s->pio, s->sm);            /* clears ISR/OSR and bit counters */
+    pio_sm_clkdiv_restart(s->pio, s->sm);
+    pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
+
+    /* Park MISO high *before* turning the pin around. The pin's output
+     * register still holds the last bit of the previous transaction, so
+     * enabling the driver first would put a stale level on the bus for the few
+     * hundred nanoseconds until the program's first OUT. No clock edge can
+     * arrive that soon, but a bus shared with the CS1 device is not the place
+     * to rely on that. */
+    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, true);
+    pio_sm_set_enabled(s->pio, s->sm, true);
+}
+
+bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
+    int sm = pio_claim_unused_sm(pio, false);
+    if (sm < 0) {
+        return false;
+    }
+
+    s->pio      = pio;
+    s->sm       = (uint)sm;
+    s->emu      = emu;
+    s->pin_mosi = SD_SLAVE_PIN_MOSI;
+    s->pin_sck  = SD_SLAVE_PIN_SCK;
+    s->pin_miso = SD_SLAVE_PIN_MISO;
+    s->pin_cs   = SD_SLAVE_PIN_CS;
+    s->cs_active = false;
+    s->stat_transactions = 0;
+    s->stat_rx_bytes = 0;
+    s->stat_tx_bytes = 0;
+
+    s->offset = pio_add_program(pio, &sd_slave_program);
+    sd_slave_program_init(pio, s->sm, s->offset,
+                          s->pin_mosi, s->pin_sck, s->pin_miso);
+
+    /* CS is a plain GPIO input we poll. Pulled up so an unconnected or
+     * floating select reads as "not selected" rather than latching us into a
+     * transaction that never clocks. */
+    gpio_init(s->pin_cs);
+    gpio_set_dir(s->pin_cs, GPIO_IN);
+    gpio_pull_up(s->pin_cs);
+
+    /* Start idle: bus released, SM stopped until CS is asserted. */
+    bus_release(s);
+    return true;
+}
+
+void sd_slave_poll(sd_slave_t *s) {
+    bool cs_low = !gpio_get(s->pin_cs);   /* CS is active low */
+
+    if (cs_low != s->cs_active) {
+        if (cs_low) {
+            bus_acquire(s);
+            sd_emu_cs_assert(s->emu);
+            s->stat_transactions++;
+        } else {
+            bus_release(s);
+            sd_emu_cs_deassert(s->emu);
+        }
+        s->cs_active = cs_low;
+    }
+
+    if (!s->cs_active) {
+        return;   /* SM is stopped; nothing can be in flight */
+    }
+
+    /* Drain everything the wire has delivered. With in_shiftdir = left and an
+     * autopush threshold of 8, the byte lands in the low 8 bits. */
+    while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
+        uint8_t b = (uint8_t)(pio_sm_get(s->pio, s->sm) & 0xFFu);
+        s->stat_rx_bytes++;
+        sd_emu_rx_byte(s->emu, b);
+    }
+
+    /* Top up the outgoing FIFO. out_shiftdir is left and the program shifts
+     * one bit at a time from the top of a 32-bit OSR, so the byte has to sit
+     * in the most significant byte. */
+    while (sd_emu_tx_pending(s->emu) && !pio_sm_is_tx_fifo_full(s->pio, s->sm)) {
+        uint8_t b = sd_emu_tx_pop(s->emu);
+        pio_sm_put(s->pio, s->sm, ((uint32_t)b) << 24);
+        s->stat_tx_bytes++;
+    }
+}

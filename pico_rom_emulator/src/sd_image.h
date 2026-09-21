@@ -1,0 +1,68 @@
+/*
+ * sd_image.h — disk image backing store for the rosco SD card emulator.
+ *
+ * Serves 512-byte blocks out of a flat image file on the Pico's own SD card,
+ * and handles replacing that image from the web UI without tearing a read that
+ * rosco has in flight.
+ *
+ * Plugs into sd_emu as its sd_emu_read_block_fn.
+ */
+
+#ifndef SD_IMAGE_H
+#define SD_IMAGE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Where the served image lives, and where an upload is staged before it is
+ * promoted. Both on the Pico's SD card. */
+#define SD_IMAGE_PATH      "/rosco/disk.img"
+#define SD_IMAGE_NEW_PATH  "/rosco/disk.new"
+#define SD_IMAGE_OLD_PATH  "/rosco/disk.old"
+
+/*
+ * Open the image and make it available to the emulator.
+ * Returns false if the SD card is not mounted or the image is missing,
+ * unreadable, or not a whole number of 512-byte blocks.
+ */
+bool sd_image_open(void);
+
+void sd_image_close(void);
+
+/* Size of the currently served image, in 512-byte blocks. 0 if not open. */
+uint32_t sd_image_num_blocks(void);
+
+/* sd_emu_read_block_fn. ctx is unused. */
+bool sd_image_read_block(uint32_t block, uint8_t *dst, void *ctx);
+
+/*
+ * Ask for the staged image at SD_IMAGE_NEW_PATH to replace the live one.
+ *
+ * The swap does NOT happen here — it happens in sd_image_service() once the
+ * bus has been quiet long enough that no read can be in flight. Returns false
+ * if no staged image is present.
+ */
+bool sd_image_request_swap(void);
+
+bool sd_image_swap_pending(void);
+
+/*
+ * Perform a requested swap if the bus is idle. Call from the same loop that
+ * calls sd_slave_poll(); bus_busy is that loop's view of chip select.
+ *
+ * Returns true on the call where a swap actually completed.
+ */
+bool sd_image_service(bool bus_busy);
+
+/* Diagnostics. */
+typedef struct {
+    uint32_t blocks_served;
+    uint32_t cache_hits;
+    uint32_t seeks;
+    uint32_t read_errors;
+    uint32_t swaps;
+} sd_image_stats_t;
+
+void sd_image_get_stats(sd_image_stats_t *out);
+
+#endif /* SD_IMAGE_H */

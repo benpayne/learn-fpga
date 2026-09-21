@@ -1,0 +1,302 @@
+/*
+ * sd_emu.c — SD card (SPI mode) device-side state machine.
+ *
+ * Everything here is driven by rosco's actual driver, not by the SD spec in
+ * general. The sequence bbsd.c performs is:
+ *
+ *   reset_card()      CS high, 10 x 0xFF          (ignored: CS is not asserted)
+ *   send_idle()       CMD0  -> expects R1 == 0x01, up to 20 attempts
+ *   get_card_type()   CMD8 arg 0x1AA -> R1, then 4 bytes, last must be 0xAA
+ *   try_acmd41()      CMD55 then CMD41 arg 0x40000000, until R1 == 0x00
+ *   (V2 only)         CMD58 -> R1 == 0, then 4 OCR bytes, byte0 & 0xC0 == 0xC0
+ *                              signals SDHC
+ *   (optional)        CMD9  -> R1 == 0, 0xFE, 16 CSD bytes, 2 CRC
+ *                     CMD59 -> R1 == 0 (CRC off)
+ *   BBSD_read_block() CMD17 -> R1 == 0, poll to 0xFE, 512 data, 2 CRC
+ *
+ * Two behaviours of that driver shape this file:
+ *
+ * 1. Before every command rosco calls wait_for_card(), which reads bytes until
+ *    it sees 0xFF. After a command it reads until bit 7 of the response is
+ *    clear. So "nothing queued" must read as 0xFF, and any number of 0xFFs
+ *    before a real response is not just tolerated but expected. We therefore
+ *    never need to be fast.
+ *
+ * 2. rosco's recv path never drives MOSI at all (research.md R4) — the comment
+ *    in mfp_gpio_spi.h claiming it sends 0xFF is wrong. MOSI simply holds
+ *    whatever the last transmitted bit left it, so every byte we see while the
+ *    host is reading is 0x00 or 0xFF. Command framing therefore cannot rely on
+ *    fill bytes; it keys on (b & 0xC0) == 0x40, which no static line can
+ *    produce.
+ */
+
+#include "sd_emu.h"
+
+#include <string.h>
+
+/* ---------------------------------------------------------------- tx queue */
+
+static void txq_reset(sd_emu_t *e) {
+    e->txq_head = 0;
+    e->txq_tail = 0;
+}
+
+static void txq_push(sd_emu_t *e, uint8_t b) {
+    if (e->txq_tail < SD_EMU_TXQ_SIZE) {
+        e->txq[e->txq_tail++] = b;
+    }
+    /* Overflow cannot happen with the responses below (max 515 into 640) and
+     * silently dropping is the right failure anyway: a short response reads as
+     * a timeout at the host rather than as corrupt data. */
+}
+
+static void txq_push_n(sd_emu_t *e, const uint8_t *p, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) {
+        txq_push(e, p[i]);
+    }
+}
+
+bool sd_emu_tx_pending(const sd_emu_t *e) {
+    return e->txq_head < e->txq_tail;
+}
+
+uint8_t sd_emu_tx_pop(sd_emu_t *e) {
+    if (e->txq_head < e->txq_tail) {
+        uint8_t b = e->txq[e->txq_head++];
+        if (e->txq_head == e->txq_tail) {
+            txq_reset(e);
+        }
+        return b;
+    }
+    return SD_IDLE_BYTE;
+}
+
+/* ------------------------------------------------------------------- CSD */
+
+/*
+ * CSD version 2.0, which is what an SDHC card reports.
+ *
+ * rosco decodes this with the BBSDCard_CSD2 bitfield struct in bbsd.h, on a
+ * big-endian m68k where bitfields pack MSB-first, so the layout below maps
+ * directly onto that struct.
+ *
+ * Two fields matter to behaviour rather than cosmetics:
+ *
+ *   csd_ver (byte 0, bits 7:6) must be 01. BBSD_get_size() returns 0 for
+ *   anything else, and sd_partial_read_p() falls through to false.
+ *
+ *   read_bl_partial (byte 6, bit 7) is deliberately 0. It sets rosco's
+ *   can_partial_read, and with it false BBSD_read_data() drains the whole
+ *   512-byte block plus CRC instead of dropping CS mid-block. That keeps every
+ *   CS deassert on a block boundary, which is the easier contract for us to
+ *   honour. (sd_emu still copes with a mid-block deassert — see
+ *   sd_emu_cs_deassert — but there is no reason to invite one.)
+ */
+static void build_csd(const sd_emu_t *e, uint8_t csd[16]) {
+    /* CSD v2 encodes capacity as (C_SIZE + 1) * 1024 blocks of 512 bytes,
+     * which is exactly how BBSD_get_size() decodes it: (c_size + 1) << 10. */
+    uint32_t c_size = (e->num_blocks / 1024u);
+    c_size = (c_size > 0) ? (c_size - 1) : 0;
+    if (c_size > 0x3FFFFF) {
+        c_size = 0x3FFFFF;  /* 22-bit field; caps the report at ~2TB */
+    }
+
+    memset(csd, 0, 16);
+    csd[0]  = 0x40;                        /* CSD_STRUCTURE = 1 (v2.0)        */
+    csd[1]  = 0x0E;                        /* TAAC (unused for SDHC)          */
+    csd[2]  = 0x00;                        /* NSAC                            */
+    csd[3]  = 0x32;                        /* TRAN_SPEED = 25 MHz             */
+    csd[4]  = 0x5B;                        /* CCC[11:4]                       */
+    csd[5]  = 0x59;                        /* CCC[3:0]=5, READ_BL_LEN=9 (512) */
+    csd[6]  = 0x00;                        /* READ_BL_PARTIAL = 0 (see above) */
+    csd[7]  = (uint8_t)((c_size >> 16) & 0x3F);
+    csd[8]  = (uint8_t)((c_size >> 8) & 0xFF);
+    csd[9]  = (uint8_t)(c_size & 0xFF);
+    csd[10] = 0x7F;                        /* ERASE_BLK_EN=1, SECTOR_SIZE hi  */
+    csd[11] = 0x80;                        /* SECTOR_SIZE lo, WP_GRP_SIZE=0   */
+    csd[12] = 0x0A;                        /* R2W_FACTOR=2, WRITE_BL_LEN hi   */
+    csd[13] = 0x40;                        /* WRITE_BL_LEN lo (=9)            */
+    csd[14] = 0x00;                        /* file format group etc.          */
+    csd[15] = 0x01;                        /* CRC7 << 1 | 1; rosco ignores it */
+}
+
+/* --------------------------------------------------------------- commands */
+
+static void respond_r1(sd_emu_t *e, uint8_t r1) {
+    txq_push(e, r1);
+}
+
+/* R3 (OCR) and R7 (interface condition) are both R1 followed by four bytes. */
+static void respond_r1_plus4(sd_emu_t *e, uint8_t r1,
+                             uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    txq_push(e, r1);
+    txq_push(e, b0);
+    txq_push(e, b1);
+    txq_push(e, b2);
+    txq_push(e, b3);
+}
+
+static uint8_t current_r1(const sd_emu_t *e) {
+    return e->idle ? SD_R1_IDLE : SD_R1_READY;
+}
+
+/* A 512-byte staging buffer for the block being served. Static rather than on
+ * the stack: this runs on core1, whose stack is 4KB, and 001's boot_manager.c
+ * is already on record as having put a 7936-byte buffer there. */
+static uint8_t block_buf[512];
+
+static void serve_block(sd_emu_t *e, uint32_t block) {
+    if (block >= e->num_blocks || e->read_block == NULL) {
+        /* Data error token: bit 0 = error. rosco's wait_for_block_start() sees
+         * a non-0xFF byte that is not 0xFE and gives up cleanly. */
+        e->stat_read_errors++;
+        txq_push(e, 0x09);
+        return;
+    }
+
+    if (!e->read_block(block, block_buf, e->read_ctx)) {
+        e->stat_read_errors++;
+        txq_push(e, 0x09);
+        return;
+    }
+
+    txq_push(e, SD_TOKEN_BLOCK_START);
+    txq_push_n(e, block_buf, 512);
+    txq_push(e, 0xFF);   /* CRC16 high — rosco reads and discards both */
+    txq_push(e, 0xFF);   /* CRC16 low */
+    e->stat_blocks_read++;
+}
+
+static void execute_command(sd_emu_t *e) {
+    uint8_t  cmd = e->cmd[0] & 0x3F;
+    uint32_t arg = ((uint32_t)e->cmd[1] << 24) | ((uint32_t)e->cmd[2] << 16) |
+                   ((uint32_t)e->cmd[3] << 8)  | (uint32_t)e->cmd[4];
+
+    bool is_acmd = e->acmd_pending;
+    e->acmd_pending = false;
+
+    e->stat_commands++;
+    e->stat_last_cmd = is_acmd ? (uint8_t)(cmd | 0x80) : cmd;
+
+    if (is_acmd) {
+        switch (cmd) {
+        case 41:  /* ACMD41 — initialise. rosco loops until this reads 0x00. */
+            /* A real card returns 0x01 for a while first. Returning ready on
+             * the first attempt is legal and saves rosco up to 400 retries. */
+            e->idle = false;
+            respond_r1(e, SD_R1_READY);
+            return;
+        default:
+            e->stat_unknown_cmds++;
+            respond_r1(e, SD_R1_ILLEGAL_COMMAND);
+            return;
+        }
+    }
+
+    switch (cmd) {
+    case 0:   /* GO_IDLE_STATE */
+        e->idle = true;
+        respond_r1(e, SD_R1_IDLE);
+        break;
+
+    case 8:   /* SEND_IF_COND. rosco checks only that the last byte echoes the
+               * check pattern it sent, and treats R1 bit 2 as "V1 card". */
+        respond_r1_plus4(e, current_r1(e),
+                         0x00, 0x00,
+                         (uint8_t)((arg >> 8) & 0x0F),   /* voltage accepted */
+                         (uint8_t)(arg & 0xFF));         /* check pattern    */
+        break;
+
+    case 9:   /* SEND_CSD */
+        {
+            uint8_t csd[16];
+            build_csd(e, csd);
+            respond_r1(e, current_r1(e));
+            txq_push(e, SD_TOKEN_BLOCK_START);
+            txq_push_n(e, csd, 16);
+            txq_push(e, 0xFF);   /* CRC */
+            txq_push(e, 0xFF);
+        }
+        break;
+
+    case 17:  /* READ_SINGLE_BLOCK. We report SDHC, so arg is a block index
+               * and needs no scaling — rosco's BBSD_read_block() already
+               * passes the raw block number for BBSD_CARD_TYPE_SDHC. */
+        respond_r1(e, current_r1(e));
+        serve_block(e, arg);
+        break;
+
+    case 55:  /* APP_CMD — next command is an ACMD */
+        e->acmd_pending = true;
+        respond_r1(e, current_r1(e));
+        break;
+
+    case 58:  /* READ_OCR. rosco tests (byte0 & 0xC0) == 0xC0 to detect SDHC:
+               * bit 31 = power-up complete, bit 30 = CCS (high capacity). */
+        respond_r1_plus4(e, current_r1(e), 0xC0, 0xFF, 0x80, 0x00);
+        break;
+
+    case 59:  /* CRC_ON_OFF — rosco disables CRC at the end of init. We never
+               * check CRCs, so this is a no-op that just needs an R1. */
+        respond_r1(e, current_r1(e));
+        break;
+
+    case 12:  /* STOP_TRANSMISSION — not used by bbsd.c, answered for safety */
+        respond_r1(e, current_r1(e));
+        break;
+
+    default:
+        e->stat_unknown_cmds++;
+        respond_r1(e, SD_R1_ILLEGAL_COMMAND);
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------ public */
+
+void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
+                 uint32_t num_blocks) {
+    memset(e, 0, sizeof(*e));
+    e->read_block = read_block;
+    e->read_ctx   = ctx;
+    e->num_blocks = num_blocks;
+    e->idle       = true;
+}
+
+void sd_emu_cs_assert(sd_emu_t *e) {
+    /* Only framing resets. Whether the card has completed ACMD41 must survive:
+     * rosco raises and drops CS repeatedly across a single init sequence. */
+    e->cmd_len = 0;
+}
+
+void sd_emu_cs_deassert(sd_emu_t *e) {
+    e->cmd_len = 0;
+    txq_reset(e);
+    /* acmd_pending deliberately survives. rosco's raw_sd_acommand() calls
+     * raw_sd_command(55) then raw_sd_command(41), and each of those asserts CS
+     * independently — dropping the flag here would break every ACMD41. */
+}
+
+void sd_emu_rx_byte(sd_emu_t *e, uint8_t b) {
+    if (e->cmd_len == 0) {
+        /* Not in a command yet. A command byte always has bits 7:6 == 01;
+         * a host that is merely clocking to read leaves MOSI static at 0x00 or
+         * 0xFF, neither of which can match. See the header comment. */
+        if ((b & 0xC0) != 0x40) {
+            return;
+        }
+        e->cmd[0]  = b;
+        e->cmd_len = 1;
+        return;
+    }
+
+    e->cmd[e->cmd_len++] = b;
+
+    if (e->cmd_len == 6) {
+        e->cmd_len = 0;
+        /* The CRC byte (cmd[5]) is not checked: rosco sends a correct CRC only
+         * for CMD0 and CMD8 and 0xFF otherwise, then disables CRC entirely
+         * with CMD59. There is nothing to validate against. */
+        execute_command(e);
+    }
+}

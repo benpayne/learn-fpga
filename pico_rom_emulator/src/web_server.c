@@ -9,7 +9,11 @@
 
 #include "web_server.h"
 #include "sd_storage.h"
-#include "boot_manager.h"
+#include "sd_image.h"
+
+/* Provided by main.c: the emulator runs on core1 and core0 only reports it. */
+extern bool     rosco_sd_is_running(void);
+extern uint32_t rosco_sd_image_blocks(void);
 #include "serial_bridge.h"
 
 #include <stdio.h>
@@ -591,23 +595,32 @@ static void handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn) {
 static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
     uint32_t uptime_s = (uint32_t)(absolute_time_diff_us(boot_time, get_absolute_time())
                                    / 1000000ULL);
-    int32_t fw_size = sd_file_size(FW_PATH_CURRENT);
     int rssi = web_server_get_rssi();
+    uint32_t blocks = rosco_sd_image_blocks();
+    sd_image_stats_t st;
+    sd_image_get_stats(&st);
 
-    char json[256];
+    char json[320];
     snprintf(json, sizeof(json),
              "{\"state\":\"running\","
-             "\"fw_name\":\"current.bin\","
-             "\"fw_size\":%ld,"
+             "\"image\":\"%s\","
+             "\"image_blocks\":%lu,"
+             "\"image_kb\":%lu,"
+             "\"blocks_served\":%lu,"
+             "\"swap_pending\":%s,"
              "\"uptime_s\":%lu,"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
-             "\"fpga_ready\":%s}",
-             (long)fw_size,
+             "\"emulator_running\":%s}",
+             SD_IMAGE_PATH,
+             (unsigned long)blocks,
+             (unsigned long)(blocks / 2u),
+             (unsigned long)st.blocks_served,
+             sd_image_swap_pending() ? "true" : "false",
              (unsigned long)uptime_s,
              rssi,
              sd_is_present() ? "true" : "false",
-             fpga_is_ready() ? "true" : "false");
+             rosco_sd_is_running() ? "true" : "false");
 
     send_json(tpcb, conn, "200 OK", json);
 }

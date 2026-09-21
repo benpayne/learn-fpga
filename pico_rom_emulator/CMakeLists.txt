@@ -18,14 +18,20 @@ add_subdirectory(lib/no-OS-FatFS/FatFs_SPI build_fatfs)
 
 add_executable(pico_rom_emulator
     src/main.c
-    src/spi_loader.c
     src/sd_storage.c
     src/hw_config.c
-    src/boot_manager.c
     src/web_server.c
-    src/file_server.c
     src/serial_bridge.c
+    # 006: rosco_m68k SD card emulator.
+    # spi_loader.c / boot_manager.c / file_server.c are deliberately absent:
+    # they drove the FPGA mailbox link from 001 and have no counterpart here.
+    src/sd_emu.c
+    src/sd_slave.c
+    src/sd_image.c
 )
+
+# 006: PIO SPI-slave program for the rosco SD card emulator.
+pico_generate_pio_header(pico_rom_emulator ${CMAKE_CURRENT_LIST_DIR}/src/sd_slave.pio)
 
 # Enable USB serial for debug output
 pico_enable_stdio_usb(pico_rom_emulator 1)
@@ -45,6 +51,7 @@ target_link_libraries(pico_rom_emulator
     hardware_spi
     hardware_uart
     hardware_gpio
+    hardware_pio
     FatFs_SPI
 )
 

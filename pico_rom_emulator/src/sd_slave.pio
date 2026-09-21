@@ -1,0 +1,97 @@
+;
+; sd_slave.pio — SPI mode 0 *slave* (device side), for rosco_m68k r1.23.
+;
+; The host is an MC68901 MFP bit-banged by 68k code (mfp_gpio_spi.h), so:
+;
+;   - SCK idles LOW, and the host changes MOSI while SCK is low and samples
+;     MISO after the rising edge. Textbook mode 0: we sample MOSI on the
+;     rising edge and present MISO on the falling edge.
+;
+;   - Edges are ~1-1.5 us apart at best and the gaps are unbounded: each edge
+;     is a separate 68k bus access, and an interrupt can land mid-byte. So this
+;     program waits on edges and never on time. There is no clock divider
+;     relationship to the host at all.
+;
+;   - The host's read path does not drive MOSI (research.md R4), so nothing
+;     here may depend on receiving 0xFF fill bytes.
+;
+; Pin mapping, configured by sd_slave_init():
+;   IN  base + 0 = MOSI   (host -> card)
+;   IN  base + 1 = SCK        -- must be IN base + 1, this is what `wait 1 pin 1`
+;                                addresses; MOSI and SCK must be consecutive GPIOs
+;   OUT base + 0 = MISO   (card -> host)
+;
+; CS is deliberately NOT handled here. A PIO `wait` cannot be interrupted, so a
+; CS deassert arriving mid-byte would leave this program blocked on an edge
+; that only the *next* transaction supplies — permanently misaligning it. The
+; CPU watches CS instead and restarts the state machine on each falling edge,
+; which also guarantees byte alignment at the start of every transaction.
+;
+
+.program sd_slave
+
+.wrap_target
+byte:
+    mov x, !null            ; X = all ones: what PULL NOBLOCK substitutes when
+                            ; the TX FIFO is empty, so an unserviced FIFO reads
+                            ; as 0xFF. For SD that means "idle or busy", which
+                            ; is exactly what rosco's wait_for_card() polls for
+                            ; — so being late is harmless rather than fatal.
+                            ; Set per byte (1 cycle, irrelevant at these
+                            ; speeds) so a CPU-side restart needs no fixup.
+    pull noblock            ; OSR <- TX FIFO, else X
+    set y, 7                ; 8 bits per byte
+bit:
+    out pins, 1             ; drive MISO. First time round this lands before
+                            ; the first rising edge; afterwards just after each
+                            ; falling edge. Both are mode 0.
+    wait 1 pin 1            ; SCK rising edge
+    in pins, 1              ; sample MOSI, same edge the host samples on
+    wait 0 pin 1            ; SCK falling edge
+    jmp y--, bit
+.wrap                       ; autopush (threshold 8) has delivered the RX byte
+
+% c-sdk {
+#include "hardware/clocks.h"
+#include "hardware/gpio.h"
+
+/*
+ * mosi_pin and sck_pin must be consecutive (sck_pin == mosi_pin + 1): the
+ * `wait 1 pin 1` above addresses SCK relative to the IN base.
+ */
+static inline void sd_slave_program_init(PIO pio, uint sm, uint offset,
+                                         uint mosi_pin, uint sck_pin,
+                                         uint miso_pin) {
+    pio_sm_config c = sd_slave_program_get_default_config(offset);
+
+    sm_config_set_in_pins(&c, mosi_pin);     /* IN base: MOSI, SCK at +1 */
+    sm_config_set_out_pins(&c, miso_pin, 1); /* OUT base: MISO           */
+    /* SET base is MISO too, purely so the transport can park the pin high
+     * before turning it around on CS assert (sd_slave.c, bus_acquire). The
+     * program itself only ever uses SET on the Y register, which is a
+     * different destination and does not collide. */
+    sm_config_set_set_pins(&c, miso_pin, 1);
+
+    /* MOSI and SCK are inputs to us; MISO starts as an input too (released),
+     * and sd_slave_bus_drive() turns it around once CS is asserted. */
+    pio_gpio_init(pio, mosi_pin);
+    pio_gpio_init(pio, sck_pin);
+    pio_gpio_init(pio, miso_pin);
+    pio_sm_set_consecutive_pindirs(pio, sm, mosi_pin, 2, false);
+    pio_sm_set_consecutive_pindirs(pio, sm, miso_pin, 1, false);
+
+    /* MSB first in both directions. Autopush at 8 delivers whole RX bytes;
+     * autopull stays OFF because the program uses PULL NOBLOCK to substitute
+     * 0xFF when we have nothing queued. */
+    sm_config_set_in_shift(&c, false, true, 8);
+    sm_config_set_out_shift(&c, false, false, 8);
+
+    /* Full speed. The point is not throughput — the host is glacial — but
+     * reacting to an edge in nanoseconds so the sampling point sits safely
+     * inside the host's very wide valid window. */
+    sm_config_set_clkdiv(&c, 1.0f);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}

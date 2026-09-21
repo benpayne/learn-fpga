@@ -1,0 +1,73 @@
+/*
+ * sd_slave.h — PIO transport for the SD card emulator.
+ *
+ * Owns the wire: drives sd_slave.pio, watches chip select, and shuttles bytes
+ * between the PIO FIFOs and the protocol state machine in sd_emu.c.
+ */
+
+#ifndef SD_SLAVE_H
+#define SD_SLAVE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "hardware/pio.h"
+#include "sd_emu.h"
+
+/*
+ * Default pins. These are the GP16-21 block that 001 used for the FPGA SPI
+ * link and the READY/RESET handshake, all free now that the FPGA side is gone.
+ *
+ * Constraint: SD_SLAVE_PIN_SCK must be SD_SLAVE_PIN_MOSI + 1. The PIO program
+ * addresses SCK as `pin 1` relative to the IN base, which is MOSI.
+ *
+ * LEVEL SHIFTING IS NOT OPTIONAL. rosco runs 5V logic and RP2040 GPIO is not
+ * 5V tolerant, so MOSI, SCK and CS must come down through shifters. MISO can
+ * go back up directly: 3.3V clears the MFP's 2.0V TTL input-high threshold.
+ * See specs/006-rosco-sd-emulator/research.md R7.
+ */
+#ifndef SD_SLAVE_PIN_MOSI
+#define SD_SLAVE_PIN_MOSI  18
+#endif
+#ifndef SD_SLAVE_PIN_SCK
+#define SD_SLAVE_PIN_SCK   19
+#endif
+#ifndef SD_SLAVE_PIN_MISO
+#define SD_SLAVE_PIN_MISO  20
+#endif
+#ifndef SD_SLAVE_PIN_CS
+#define SD_SLAVE_PIN_CS    21
+#endif
+
+typedef struct {
+    PIO       pio;
+    uint      sm;
+    uint      offset;
+    uint      pin_mosi, pin_sck, pin_miso, pin_cs;
+    bool      cs_active;        /* mirrors the last CS level we acted on */
+    sd_emu_t *emu;
+
+    /* diagnostics */
+    uint32_t  stat_transactions;
+    uint32_t  stat_rx_bytes;
+    uint32_t  stat_tx_bytes;
+} sd_slave_t;
+
+/*
+ * Claim a PIO state machine, load the program and start watching CS.
+ * Returns false if no state machine was free.
+ */
+bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu);
+
+/*
+ * Service the wire. Must be called in a tight loop on a core that has nothing
+ * else to do — it never blocks. Handles CS edges, drains the RX FIFO into the
+ * emulator, and tops the TX FIFO back up from it.
+ *
+ * Missing a deadline here is safe by construction: an unserviced TX FIFO
+ * clocks out 0xFF, which SD defines as idle/busy and which rosco polls for
+ * anyway. Lateness costs a retry, never correctness.
+ */
+void sd_slave_poll(sd_slave_t *s);
+
+#endif /* SD_SLAVE_H */
