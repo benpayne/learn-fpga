@@ -99,6 +99,11 @@ static void core1_entry(void) {
     if (!sd_image_open()) {
         printf("[CORE1] no disk image at %s; rosco will see an empty card\n",
                SD_IMAGE_PATH);
+    } else {
+        /* Parse the image's root directory now, while core1 is still the only
+         * user of the card. The web UI serves this from cache; it must never
+         * reach for the card itself. */
+        sd_image_refresh_listing();
     }
 
     sd_emu_init(&emu, sd_image_read_block, NULL, sd_image_num_blocks());

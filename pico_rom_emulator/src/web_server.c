@@ -125,6 +125,7 @@ static void   parse_multipart_boundary(http_conn_t *conn);
 static void   handle_request(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_post_upload(struct tcp_pcb *tpcb, http_conn_t *conn,
                                   const uint8_t *body, uint32_t body_len);
 static void   handle_post_reset(struct tcp_pcb *tpcb, http_conn_t *conn);
@@ -519,6 +520,8 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             handle_get_status(tpcb, conn);
         } else if (strcmp(conn->path, "/serial") == 0) {
             handle_get_serial(tpcb, conn);
+        } else if (strcmp(conn->path, "/image/files") == 0) {
+            handle_get_image_files(tpcb, conn);
         } else if (strcmp(conn->path, "/files") == 0) {
             handle_get_files(tpcb, conn);
         } else if (strcmp(conn->path, "/config") == 0) {
@@ -559,38 +562,153 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
 
 static const char INDEX_HTML[] =
     "<!DOCTYPE html><html><head>"
-    "<title>Pico ROM Emulator</title>"
+    "<title>rosco SD card emulator</title>"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
     "<style>"
-    "body{font-family:sans-serif;max-width:600px;margin:2em auto;padding:0 1em}"
-    "h1{color:#333}pre{background:#f4f4f4;padding:1em;overflow-x:auto}"
-    ".btn{display:inline-block;padding:.5em 1em;margin:.5em;background:#0066cc;"
-    "color:white;border:none;border-radius:4px;cursor:pointer;font-size:1em}"
+    "body{font-family:system-ui,sans-serif;max-width:860px;margin:2em auto;"
+    "padding:0 1em;color:#222}"
+    "h1{margin-bottom:.1em}h2{margin-top:1.6em;font-size:1.1em;color:#444}"
+    ".sub{color:#777;margin-top:0}"
+    ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));"
+    "gap:.6em;margin:1em 0}"
+    ".card{background:#f5f6f8;border-radius:6px;padding:.7em .9em}"
+    ".card .k{font-size:.75em;color:#777;text-transform:uppercase;"
+    "letter-spacing:.04em}"
+    ".card .v{font-size:1.15em;font-weight:600;margin-top:.15em}"
+    "table{border-collapse:collapse;width:100%;font-size:.92em}"
+    "th,td{text-align:left;padding:.35em .5em;border-bottom:1px solid #e3e3e3}"
+    "th{color:#666;font-weight:600;font-size:.8em;text-transform:uppercase}"
+    "td.n{text-align:right;font-variant-numeric:tabular-nums}"
+    "code{background:#eef;padding:.1em .3em;border-radius:3px;font-size:.9em}"
+    ".dir{color:#06c;font-weight:600}"
+    ".btn{padding:.5em 1em;margin:.3em .3em .3em 0;background:#0066cc;"
+    "color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:.95em}"
+    ".warn{background:#fff6e0;border-left:3px solid #e8a33d;padding:.6em .9em;"
+    "border-radius:4px;margin:.8em 0}"
     "</style></head><body>"
-    "<h1>Pico ROM Emulator</h1>"
-    "<p>WiFi-enabled FPGA firmware loader</p>"
-    "<h2>Status</h2>"
-    "<pre id=\"st\">Loading...</pre>"
-    "<h2>Upload Firmware</h2>"
-    "<form method=\"POST\" action=\"/upload/fw\" enctype=\"multipart/form-data\">"
-    "<input type=\"file\" name=\"firmware\" accept=\".bin\">"
-    "<button type=\"submit\" class=\"btn\">Upload</button>"
-    "</form>"
+    "<h1>rosco SD card emulator</h1>"
+    "<p class=\"sub\">The Pico is pretending to be the SD card on rosco's "
+    "SPI bus. This page shows what rosco will see.</p>"
+
+    "<h2>Emulated card</h2>"
+    "<div class=\"grid\" id=\"cards\"></div>"
+
+    "<h2>Contents of the image</h2>"
+    "<div id=\"imgmeta\" class=\"sub\"></div>"
+    "<table><thead><tr><th>Name</th><th>8.3 name (what rosco sees)</th>"
+    "<th class=\"n\">Size</th></tr></thead>"
+    "<tbody id=\"files\"><tr><td colspan=\"3\">Loading...</td></tr></tbody>"
+    "</table>"
+
     "<h2>Controls</h2>"
-    "<button class=\"btn\" onclick=\"doReset(false)\">Reset FPGA</button>"
-    "<button class=\"btn\" onclick=\"doReset(true)\">Reload + Reset</button>"
+    "<button class=\"btn\" onclick=\"reloadImage()\">Reload image from card</button>"
+    "<p class=\"sub\">Takes effect once rosco's chip select has been idle. "
+    "Note that rosco caches FAT structures, so it must be reset before it will "
+    "see a changed filesystem.</p>"
+
     "<script>"
-    "fetch('/status').then(r=>r.json()).then(j=>{"
-    "document.getElementById('st').textContent=JSON.stringify(j,null,2)});"
-    "function doReset(reload){"
-    "fetch('/reset',{method:'POST',headers:{'Content-Type':'application/json'},"
-    "body:JSON.stringify({reload:reload})}).then(r=>r.json())"
-    ".then(j=>alert(j.ok?'Reset sent':'Error: '+JSON.stringify(j)))}"
+    "function fmt(n){if(n<1024)return n+' B';"
+    "if(n<1048576)return (n/1024).toFixed(1)+' KB';"
+    "return (n/1048576).toFixed(2)+' MB'}"
+    "function card(k,v){return '<div class=\"card\"><div class=\"k\">'+k+"
+    "'</div><div class=\"v\">'+v+'</div></div>'}"
+    "function st(){fetch('/status').then(r=>r.json()).then(j=>{"
+    "document.getElementById('cards').innerHTML="
+    "card('Capacity',fmt(j.image_kb*1024))+"
+    "card('Blocks',j.image_blocks)+"
+    "card('Blocks served',j.blocks_served)+"
+    "card('Emulator',j.emulator_running?'running':'stopped')+"
+    "card('SD card',j.sd_present?'mounted':'absent')+"
+    "card('Uptime',j.uptime_s+' s');"
+    "}).catch(()=>{})}"
+    "function files(){fetch('/image/files').then(r=>r.json()).then(j=>{"
+    "var m=document.getElementById('imgmeta');"
+    "var b=document.getElementById('files');"
+    "if(!j.ok){m.innerHTML='<div class=\"warn\">Could not read the image: '+"
+    "(j.error||'unknown')+'</div>';b.innerHTML='';return}"
+    "m.textContent=j.image+'  -  FAT'+j.fat_bits+', '+j.clusters+"
+    "' clusters, filesystem at sector '+j.lba_begin+"
+    "(j.truncated?'  (listing capped)':'');"
+    "if(!j.files.length){b.innerHTML='<tr><td colspan=3>Image is empty</td></tr>';"
+    "return}"
+    "var t=0,h='';j.files.forEach(f=>{t+=f.size;"
+    "h+='<tr><td'+(f.dir?' class=\"dir\"':'')+'>'+f.name+(f.dir?'/':'')+"
+    "'</td><td><code>'+f['short']+'</code></td><td class=\"n\">'+"
+    "(f.dir?'':fmt(f.size))+'</td></tr>'});"
+    "h+='<tr><td colspan=2><b>'+j.count+' entries</b></td>'+"
+    "'<td class=\"n\"><b>'+fmt(t)+'</b></td></tr>';"
+    "b.innerHTML=h;"
+    "}).catch(()=>{document.getElementById('files').innerHTML="
+    "'<tr><td colspan=3>Unable to load listing</td></tr>'})}"
+    "function reloadImage(){fetch('/reset',{method:'POST',"
+    "headers:{'Content-Type':'application/json'},body:'{}'})"
+    ".then(r=>r.json()).then(j=>{setTimeout(function(){st();files()},1200)})}"
+    "st();files();setInterval(st,2000);"
     "</script></body></html>";
 
 static void handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn) {
     send_response(tpcb, conn, "200 OK", "text/html",
                   INDEX_HTML, sizeof(INDEX_HTML) - 1);
+}
+
+// ---------------------------------------------------------------------------
+// GET /image/files - what is inside the served disk image
+//
+// Served entirely from the cache core1 built. Parsing the image means reading
+// it through FatFs, and only core1 may touch the card (FF_FS_REENTRANT = 0),
+// so this handler must never call fatdir_* itself.
+// ---------------------------------------------------------------------------
+
+static void handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    const fatdir_entry_t *entries = NULL;
+    bool truncated = false;
+    int n = sd_image_get_listing(&entries, &truncated);
+    int status = sd_image_listing_status();
+    const fatdir_info_t *info = sd_image_get_info();
+
+    /* Built in one buffer and sent in a single response: the listing is
+     * bounded at SD_IMAGE_MAX_ENTRIES and names are short. */
+    static char json[8192];
+    int len = 0;
+
+    len += snprintf(json + len, sizeof(json) - len,
+                    "{\"image\":\"%s\",\"ok\":%s,",
+                    SD_IMAGE_PATH, status == 0 ? "true" : "false");
+
+    if (status != 0) {
+        len += snprintf(json + len, sizeof(json) - len,
+                        "\"error\":\"%s\",", fatdir_strerror(status));
+    } else {
+        len += snprintf(json + len, sizeof(json) - len,
+                        "\"fat_bits\":%d,\"clusters\":%lu,"
+                        "\"lba_begin\":%lu,",
+                        info->fat_bits,
+                        (unsigned long)info->clusters,
+                        (unsigned long)info->lba_begin);
+    }
+
+    len += snprintf(json + len, sizeof(json) - len,
+                    "\"truncated\":%s,\"count\":%d,\"files\":[",
+                    truncated ? "true" : "false", n);
+
+    for (int i = 0; i < n; i++) {
+        /* Leave room for the closing "]}" plus a NUL. */
+        if (len > (int)sizeof(json) - 160) {
+            truncated = true;
+            break;
+        }
+        len += snprintf(json + len, sizeof(json) - len,
+                        "%s{\"name\":\"%s\",\"short\":\"%s\","
+                        "\"size\":%lu,\"dir\":%s}",
+                        i ? "," : "",
+                        entries[i].name, entries[i].shortname,
+                        (unsigned long)entries[i].size,
+                        entries[i].is_dir ? "true" : "false");
+    }
+
+    snprintf(json + len, sizeof(json) - len, "]}");
+
+    send_json(tpcb, conn, "200 OK", json);
 }
 
 // ---------------------------------------------------------------------------
@@ -647,14 +765,20 @@ static void handle_post_reset(struct tcp_pcb *tpcb, http_conn_t *conn) {
         }
     }
 
-    printf("[HTTP] Reset requested (reload=%s)\n", reload ? "true" : "false");
+    (void)reload;
+    printf("[HTTP] Image reload requested\n");
 
-    // Send command to core 1 via multicore FIFO
-    // Encode: bit 0 = reload flag
-    uint32_t cmd = CORE1_CMD_RESET | (reload ? 0x100 : 0);
-    multicore_fifo_push_blocking(cmd);
+    /* This used to multicore_fifo_push_blocking() a reset command for the FPGA
+     * boot sequencer. There is no FPGA on this branch and core1 never drains
+     * that FIFO, so once it filled, core0 would block here forever and take the
+     * web server down with it.
+     *
+     * The useful equivalent is reloading the disk image, which core1 performs
+     * from its own loop once the bus is idle — never underneath a read. */
+    sd_image_request_reload();
 
-    send_json(tpcb, conn, "200 OK", "{\"ok\":true}");
+    send_json(tpcb, conn, "200 OK",
+              "{\"ok\":true,\"action\":\"image reload queued\"}");
 }
 
 // ---------------------------------------------------------------------------

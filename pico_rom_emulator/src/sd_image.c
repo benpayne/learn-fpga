@@ -53,9 +53,17 @@ static uint32_t cache_block = UINT32_MAX;
 
 /* Deferred swap state. */
 static bool     swap_pending = false;
+static bool     reload_pending = false;
 static uint32_t bus_idle_since_ms = 0;
 
 static sd_image_stats_t stats;
+
+/* Cached root-directory listing of the served image. */
+static fatdir_entry_t listing[SD_IMAGE_MAX_ENTRIES];
+static int            listing_count = 0;
+static bool           listing_truncated = false;
+static int            listing_status = 0;
+static fatdir_info_t  listing_info;
 
 /* ------------------------------------------------------------------ open */
 
@@ -122,6 +130,48 @@ bool sd_image_open(void) {
     printf("[IMG] serving %s: %u blocks (%u KB)\n",
            SD_IMAGE_PATH, img_blocks, img_blocks / 2u);
     return true;
+}
+
+void sd_image_refresh_listing(void) {
+    listing_count = 0;
+    listing_truncated = false;
+    listing_status = 0;
+    memset(&listing_info, 0, sizeof(listing_info));
+
+    if (!img_open) {
+        listing_status = FATDIR_ERR_READ;
+        return;
+    }
+
+    int n = fatdir_list_root(sd_image_read_block, NULL,
+                             listing, SD_IMAGE_MAX_ENTRIES, &listing_info);
+    if (n < 0) {
+        listing_status = n;
+        printf("[IMG] could not read the image's directory: %s\n",
+               fatdir_strerror(n));
+        return;
+    }
+
+    listing_truncated = (n > SD_IMAGE_MAX_ENTRIES);
+    listing_count = listing_truncated ? SD_IMAGE_MAX_ENTRIES : n;
+
+    printf("[IMG] image contains %d entr%s (FAT%d)%s\n",
+           n, n == 1 ? "y" : "ies", listing_info.fat_bits,
+           listing_truncated ? ", listing capped" : "");
+}
+
+int sd_image_get_listing(const fatdir_entry_t **entries, bool *truncated) {
+    if (entries)   *entries   = listing;
+    if (truncated) *truncated = listing_truncated;
+    return listing_count;
+}
+
+int sd_image_listing_status(void) {
+    return listing_status;
+}
+
+const fatdir_info_t *sd_image_get_info(void) {
+    return &listing_info;
 }
 
 void sd_image_close(void) {
@@ -196,8 +246,14 @@ bool sd_image_swap_pending(void) {
     return swap_pending;
 }
 
+void sd_image_request_reload(void) {
+    reload_pending = true;
+    bus_idle_since_ms = to_ms_since_boot(get_absolute_time());
+    printf("[IMG] reload requested, waiting for an idle bus\n");
+}
+
 bool sd_image_service(bool bus_busy) {
-    if (!swap_pending) {
+    if (!swap_pending && !reload_pending) {
         return false;
     }
 
@@ -210,6 +266,21 @@ bool sd_image_service(bool bus_busy) {
     if ((now - bus_idle_since_ms) < SWAP_IDLE_REQUIRED_MS) {
         return false;
     }
+
+    /* A plain reload: reopen whatever is on the card now and re-read its
+     * directory. No renaming, so it cannot lose the current image. */
+    if (reload_pending && !swap_pending) {
+        reload_pending = false;
+        sd_image_close();
+        if (sd_image_open()) {
+            sd_image_refresh_listing();
+            printf("[IMG] image reloaded\n");
+            return true;
+        }
+        printf("[IMG] reload failed; no image is being served\n");
+        return false;
+    }
+    reload_pending = false;
 
     /* Bus has been quiet long enough: nothing can be mid-read. */
     sd_image_close();
@@ -241,6 +312,7 @@ bool sd_image_service(bool bus_busy) {
     }
 
     stats.swaps++;
+    sd_image_refresh_listing();
     printf("[IMG] image swapped. rosco must be reset for it to see the "
            "new filesystem.\n");
     return true;

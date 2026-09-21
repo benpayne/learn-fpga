@@ -28,6 +28,7 @@ add_executable(pico_rom_emulator
     src/sd_emu.c
     src/sd_slave.c
     src/sd_image.c
+    src/fatdir.c
 )
 
 # 006: PIO SPI-slave program for the rosco SD card emulator.

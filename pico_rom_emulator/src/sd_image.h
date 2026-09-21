@@ -14,6 +14,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "fatdir.h"
+
 /* Where the served image lives, and where an upload is staged before it is
  * promoted. Both on the Pico's SD card. */
 #define SD_IMAGE_PATH      "/rosco/disk.img"
@@ -47,12 +49,41 @@ bool sd_image_request_swap(void);
 bool sd_image_swap_pending(void);
 
 /*
+ * Ask for the image to be closed and reopened (and its listing rebuilt).
+ * Like a swap, this happens in sd_image_service() once the bus is idle, never
+ * underneath a read in flight. Use after changing the image on the card.
+ */
+void sd_image_request_reload(void);
+
+/*
  * Perform a requested swap if the bus is idle. Call from the same loop that
  * calls sd_slave_poll(); bus_busy is that loop's view of chip select.
  *
  * Returns true on the call where a swap actually completed.
  */
 bool sd_image_service(bool bus_busy);
+
+/*
+ * The root directory of the served image — what rosco will see.
+ *
+ * Built on core1 right after the image is opened (and again after a swap),
+ * never on demand. Parsing it means reading the image through FatFs, and only
+ * core1 may do that; a web request arriving on core0 must be served from this
+ * cache rather than going to the card itself.
+ */
+#define SD_IMAGE_MAX_ENTRIES 96
+
+void sd_image_refresh_listing(void);
+
+/* Returns the entry count; *entries points at the cached array.
+ * *truncated is set if the directory held more than SD_IMAGE_MAX_ENTRIES. */
+int  sd_image_get_listing(const fatdir_entry_t **entries, bool *truncated);
+
+/* Negative fatdir_status_t if the last parse failed, 0 otherwise. */
+int  sd_image_listing_status(void);
+
+/* Volume geometry from the last successful parse. */
+const fatdir_info_t *sd_image_get_info(void);
 
 /* Diagnostics. */
 typedef struct {
