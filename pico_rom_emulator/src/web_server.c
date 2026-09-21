@@ -11,6 +11,7 @@
 #include "sd_storage.h"
 #include "sd_image.h"
 #include "img_disk.h"
+#include "ff.h"   /* f_unlink for DELETE /image/files/ */
 
 /* Provided by main.c: the emulator runs on core1 and core0 only reports it. */
 extern bool     rosco_sd_is_running(void);
@@ -137,6 +138,7 @@ static void   handle_request(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_delete_image_file(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_post_upload(struct tcp_pcb *tpcb, http_conn_t *conn,
                                   const uint8_t *body, uint32_t body_len);
 static void   handle_post_reset(struct tcp_pcb *tpcb, http_conn_t *conn);
@@ -574,7 +576,9 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             handle_not_found(tpcb, conn);
         }
     } else if (strcmp(conn->method, "DELETE") == 0) {
-        if (strncmp(conn->path, "/files/", 7) == 0) {
+        if (strncmp(conn->path, "/image/files/", 13) == 0) {
+            handle_delete_image_file(tpcb, conn);
+        } else if (strncmp(conn->path, "/files/", 7) == 0) {
             handle_delete_file(tpcb, conn);
         } else {
             handle_not_found(tpcb, conn);
@@ -611,6 +615,9 @@ static const char INDEX_HTML[] =
     ".dir{color:#06c;font-weight:600}"
     ".btn{padding:.5em 1em;margin:.3em .3em .3em 0;background:#0066cc;"
     "color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:.95em}"
+    ".del{background:#fff;border:1px solid #d33;color:#d33;border-radius:3px;"
+    "padding:.15em .5em;cursor:pointer;font-size:.8em}"
+    ".del:hover{background:#d33;color:#fff}"
     ".warn{background:#fff6e0;border-left:3px solid #e8a33d;padding:.6em .9em;"
     "border-radius:4px;margin:.8em 0}"
     "</style></head><body>"
@@ -624,8 +631,8 @@ static const char INDEX_HTML[] =
     "<h2>Contents of the image</h2>"
     "<div id=\"imgmeta\" class=\"sub\"></div>"
     "<table><thead><tr><th>Name</th><th>8.3 name (what rosco sees)</th>"
-    "<th class=\"n\">Size</th></tr></thead>"
-    "<tbody id=\"files\"><tr><td colspan=\"3\">Loading...</td></tr></tbody>"
+    "<th class=\"n\">Size</th><th></th></tr></thead>"
+    "<tbody id=\"files\"><tr><td colspan=\"4\">Loading...</td></tr></tbody>"
     "</table>"
 
     "<h2>Add a file to the image</h2>"
@@ -664,17 +671,28 @@ static const char INDEX_HTML[] =
     "m.textContent=j.image+'  -  FAT'+j.fat_bits+', '+j.clusters+"
     "' clusters, filesystem at sector '+j.lba_begin+"
     "(j.truncated?'  (listing capped)':'');"
-    "if(!j.files.length){b.innerHTML='<tr><td colspan=3>Image is empty</td></tr>';"
+    "if(!j.files.length){b.innerHTML='<tr><td colspan=4>Image is empty</td></tr>';"
     "return}"
     "var t=0,h='';j.files.forEach(f=>{t+=f.size;"
     "h+='<tr><td'+(f.dir?' class=\"dir\"':'')+'>'+f.name+(f.dir?'/':'')+"
     "'</td><td><code>'+f['short']+'</code></td><td class=\"n\">'+"
-    "(f.dir?'':fmt(f.size))+'</td></tr>'});"
+    "(f.dir?'':fmt(f.size))+'</td><td>'+(f.dir?'':"
+    "'<button class=\"del\" onclick=\"delf(\\''+f.name+'\\')\">delete</button>')"
+    "+'</td></tr>'});"
     "h+='<tr><td colspan=2><b>'+j.count+' entries</b></td>'+"
-    "'<td class=\"n\"><b>'+fmt(t)+'</b></td></tr>';"
+    "'<td class=\"n\"><b>'+fmt(t)+'</b></td><td></td></tr>';"
     "b.innerHTML=h;"
     "}).catch(()=>{document.getElementById('files').innerHTML="
-    "'<tr><td colspan=3>Unable to load listing</td></tr>'})}"
+    "'<tr><td colspan=4>Unable to load listing</td></tr>'})}"
+    "function delf(n){if(!confirm('Delete '+n+' from the image?'))return;"
+    "fetch('/image/files/'+encodeURIComponent(n),{method:'DELETE'})"
+    ".then(r=>r.json()).then(j=>{var m=document.getElementById('upmsg');"
+    "if(j.ok){m.innerHTML='<div class=\"warn\">Deleted '+n+'. Reset rosco "
+    "before it will notice.</div>'}else{m.textContent='Delete failed: '+"
+    "(j.error||'unknown')}"
+    "setTimeout(function(){files();st()},600)})"
+    ".catch(()=>{document.getElementById('upmsg').textContent="
+    "'Delete request failed.'})}"
     "function upload(e){e.preventDefault();"
     "var fi=document.getElementById('f');var m=document.getElementById('upmsg');"
     "if(!fi.files.length){m.textContent='Choose a file first.';return false}"
@@ -753,6 +771,61 @@ static void handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
     snprintf(json + len, sizeof(json) - len, "]}");
 
     send_json(tpcb, conn, "200 OK", json);
+}
+
+// ---------------------------------------------------------------------------
+// DELETE /image/files/<name> - remove a file from inside the disk image
+//
+// Same discipline as the upload path: borrow the card from core1, act, hand it
+// straight back, then ask core1 to re-read the directory. Refreshing here
+// would parse on the wrong core and, while the lease is held, read nothing.
+// ---------------------------------------------------------------------------
+
+static void handle_delete_image_file(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    const char *name = conn->path + 13;   /* past "/image/files/" */
+
+    /* Reject anything that could escape the image's root. The name comes
+     * straight off the wire; a path separator or a parent reference here would
+     * be an unlink somewhere we did not intend. */
+    if (name[0] == '\0' || strchr(name, '/') || strchr(name, '\\') ||
+        strstr(name, "..")) {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"invalid filename\"}");
+        return;
+    }
+
+    if (!sd_image_lease_acquire(5000)) {
+        send_json(tpcb, conn, "503 Service Unavailable",
+                  "{\"ok\":false,\"error\":\"card busy; is rosco mid-read?\"}");
+        return;
+    }
+
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s", IMG_DISK_PATH, name);
+    FRESULT fr = f_unlink(path);
+
+    sd_image_lease_release();
+    sd_image_request_listing_refresh();
+
+    printf("[HTTP] delete %s -> %d\n", path, (int)fr);
+
+    if (fr == FR_OK) {
+        char json[192];
+        char esc[96];
+        json_escape_into(esc, sizeof(esc), name);
+        snprintf(json, sizeof(json),
+                 "{\"ok\":true,\"deleted\":\"%s\"}", esc);
+        send_json(tpcb, conn, "200 OK", json);
+    } else if (fr == FR_NO_FILE || fr == FR_NO_PATH) {
+        send_json(tpcb, conn, "404 Not Found",
+                  "{\"ok\":false,\"error\":\"no such file in the image\"}");
+    } else {
+        char json[160];
+        snprintf(json, sizeof(json),
+                 "{\"ok\":false,\"error\":\"f_unlink failed\",\"fr\":%d}",
+                 (int)fr);
+        send_json(tpcb, conn, "500 Internal Server Error", json);
+    }
 }
 
 // ---------------------------------------------------------------------------
