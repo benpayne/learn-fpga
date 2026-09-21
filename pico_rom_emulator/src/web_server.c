@@ -98,6 +98,13 @@ typedef struct {
     char         body_buf[256];
     uint16_t     body_len;
     uint32_t     body_remaining;
+
+    // Outgoing body still to be written. lwIP here has MEM_SIZE = 4000, and
+    // TCP_WRITE_FLAG_COPY allocates from that heap, so a body of a few KB
+    // cannot go out in one tcp_write. What is left is pushed from
+    // http_sent_cb() as the peer acknowledges and buffer space frees up.
+    const char  *send_ptr;
+    uint32_t     send_remaining;
 } http_conn_t;
 
 // ---------------------------------------------------------------------------
@@ -117,6 +124,7 @@ static err_t  http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_
 static err_t  http_sent_cb(void *arg, struct tcp_pcb *tpcb, u16_t len);
 static void   http_err_cb(void *arg, err_t err);
 static void   conn_close(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   send_pending(struct tcp_pcb *tpcb, http_conn_t *conn);
 
 static void   parse_request_line(http_conn_t *conn);
 static void   parse_content_length(http_conn_t *conn);
@@ -415,7 +423,18 @@ static err_t http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t
 static err_t http_sent_cb(void *arg, struct tcp_pcb *tpcb, u16_t len) {
     (void)len;
     http_conn_t *conn = (http_conn_t *)arg;
-    if (conn && conn->phase == CONN_DONE) {
+    if (!conn) {
+        return ERR_OK;
+    }
+
+    /* Buffer space has just freed up; push whatever is left of the body.
+     * Closing before it is all out is what produced blank pages. */
+    if (conn->send_remaining > 0) {
+        send_pending(tpcb, conn);
+        return ERR_OK;
+    }
+
+    if (conn->phase == CONN_DONE) {
         conn_close(tpcb, conn);
     }
     return ERR_OK;
@@ -1340,10 +1359,42 @@ static void handle_post_config(struct tcp_pcb *tpcb, http_conn_t *conn) {
 // Response helpers
 // ---------------------------------------------------------------------------
 
+static void send_pending(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    while (conn->send_remaining > 0) {
+        u16_t space = tcp_sndbuf(tpcb);
+        if (space == 0) {
+            break;                 /* resumes from http_sent_cb() */
+        }
+
+        /* Keep each write well inside lwIP's 4000-byte heap: TCP_WRITE_FLAG_COPY
+         * allocates the pbuf from it, and other connections draw on it too. */
+        u16_t chunk = (conn->send_remaining > space)
+                          ? space : (u16_t)conn->send_remaining;
+        if (chunk > 1024) {
+            chunk = 1024;
+        }
+
+        err_t err = tcp_write(tpcb, conn->send_ptr, chunk, TCP_WRITE_FLAG_COPY);
+        if (err != ERR_OK) {
+            /* Out of buffers for now. Not fatal and not silent: come back when
+             * the peer acknowledges something. */
+            if (err != ERR_MEM) {
+                printf("[HTTP] tcp_write failed: %d\n", (int)err);
+                conn->send_remaining = 0;
+            }
+            break;
+        }
+
+        conn->send_ptr       += chunk;
+        conn->send_remaining -= chunk;
+    }
+
+    tcp_output(tpcb);
+}
+
 static void send_response(struct tcp_pcb *tpcb, http_conn_t *conn,
                            const char *status, const char *content_type,
                            const char *body, uint32_t body_len) {
-    // Build HTTP response header
     char hdr[256];
     int hdr_len = snprintf(hdr, sizeof(hdr),
                            "HTTP/1.1 %s\r\n"
@@ -1357,16 +1408,32 @@ static void send_response(struct tcp_pcb *tpcb, http_conn_t *conn,
 
     conn->phase = CONN_DONE;
 
-    // Send header
-    tcp_write(tpcb, hdr, (u16_t)hdr_len, TCP_WRITE_FLAG_COPY);
-
-    // Send body (may need multiple writes for large bodies, but our
-    // responses are small enough to fit in a single TCP segment)
-    if (body_len > 0) {
-        tcp_write(tpcb, body, (u16_t)body_len, TCP_WRITE_FLAG_COPY);
+    err_t err = tcp_write(tpcb, hdr, (u16_t)hdr_len, TCP_WRITE_FLAG_COPY);
+    if (err != ERR_OK) {
+        printf("[HTTP] header write failed: %d\n", (int)err);
+        conn->send_ptr = NULL;
+        conn->send_remaining = 0;
+        tcp_output(tpcb);
+        return;
     }
 
-    tcp_output(tpcb);
+    /*
+     * The body is written in chunks rather than one call. This used to be a
+     * single tcp_write whose return value was discarded, on the assumption
+     * that every response fit in one segment. A 3.7KB page does not fit in a
+     * 4000-byte lwIP heap, so the header went out with a Content-Length the
+     * body never followed, and the browser rendered a blank page with no error
+     * anywhere to explain it.
+     *
+     * Bodies must be stable until fully sent. Every caller passes either a
+     * string literal or a static buffer that lives at least until the next
+     * request, which holds because responses complete before the next one is
+     * parsed on this single-threaded stack.
+     */
+    conn->send_ptr       = body;
+    conn->send_remaining = body_len;
+
+    send_pending(tpcb, conn);
 }
 
 static void send_json(struct tcp_pcb *tpcb, http_conn_t *conn,

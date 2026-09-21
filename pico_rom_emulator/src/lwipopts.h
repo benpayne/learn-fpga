@@ -14,7 +14,12 @@
 
 #define MEM_LIBC_MALLOC             0
 #define MEM_ALIGNMENT               4
-#define MEM_SIZE                    4000
+/* Raised from 4000. TCP_WRITE_FLAG_COPY allocates outgoing pbufs from this
+ * heap, and at 4000 a single multi-KB page could not be written at all —
+ * tcp_write returned ERR_MEM and the response body silently never went out.
+ * web_server.c now chunks its writes so it no longer depends on this being
+ * large, but headroom here keeps concurrent requests from starving. */
+#define MEM_SIZE                    8000
 #define MEMP_NUM_TCP_SEG            32
 #define MEMP_NUM_ARP_QUEUE          10
 #define PBUF_POOL_SIZE              24
