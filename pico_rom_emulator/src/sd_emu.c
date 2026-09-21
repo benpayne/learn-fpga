@@ -94,8 +94,14 @@ uint8_t sd_emu_tx_pop(sd_emu_t *e) {
  */
 static void build_csd(const sd_emu_t *e, uint8_t csd[16]) {
     /* CSD v2 encodes capacity as (C_SIZE + 1) * 1024 blocks of 512 bytes,
-     * which is exactly how BBSD_get_size() decodes it: (c_size + 1) << 10. */
-    uint32_t c_size = (e->num_blocks / 1024u);
+     * which is exactly how BBSD_get_size() decodes it: (c_size + 1) << 10.
+     *
+     * The representable granularity is therefore 512KB, and sd_emu_init() has
+     * already rounded num_blocks down to a multiple of 1024 so that what we
+     * advertise here and what serve_block() will actually serve are the same
+     * number. Without that rounding an image of, say, 512 blocks would be
+     * advertised as 1024 and rosco could read off the end of it. */
+    uint32_t c_size = e->num_blocks / 1024u;
     c_size = (c_size > 0) ? (c_size - 1) : 0;
     if (c_size > 0x3FFFFF) {
         c_size = 0x3FFFFF;  /* 22-bit field; caps the report at ~2TB */
@@ -259,8 +265,15 @@ void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
     memset(e, 0, sizeof(*e));
     e->read_block = read_block;
     e->read_ctx   = ctx;
-    e->num_blocks = num_blocks;
     e->idle       = true;
+
+    /* Round down to the 512KB granularity a CSD v2 can express. Any tail
+     * beyond that is simply never served, which is the safe direction: the
+     * capacity we advertise is then always one we can honour. An image under
+     * 512KB rounds to zero and every read fails cleanly with an error token —
+     * a diagnosable "empty card" rather than a card that lies about its size.
+     * sd_image_open() rejects such images before we ever get here. */
+    e->num_blocks = (num_blocks / 1024u) * 1024u;
 }
 
 void sd_emu_cs_assert(sd_emu_t *e) {

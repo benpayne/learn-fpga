@@ -380,6 +380,96 @@ int main(void) {
               "2000 static-line bytes are never parsed as a command");
     }
 
+    /* ---- 9. advertised capacity must never exceed what we can serve ---- */
+    printf("\ncapacity reporting\n");
+    {
+        /* A CSD v2 expresses capacity only in 512KB units. The emulator must
+         * round DOWN to that, never up, or rosco reads off the end of the
+         * image. These sizes are all deliberately awkward. */
+        /* Sizes at or above one unit. Below that the format has nothing to
+         * say — C_SIZE = 0 already means 1024 blocks — so a sub-512KB card is
+         * simply not representable and is handled as a separate property
+         * below. sd_image_open() refuses such images for exactly this reason. */
+        const uint32_t sizes[] = {
+            1024,      /* exactly one unit              */
+            2048,      /* exact multiple                */
+            1500,      /* ragged: rounds down to 1024   */
+            2047,      /* one block short of 2 units    */
+            1025,      /* one block over 1 unit         */
+            4096,      /* 2MB                           */
+            1024u * 1024u,  /* 512MB                    */
+        };
+        bool never_over = true;
+        for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+            sd_emu_t t;
+            sd_emu_init(&t, image_read_block, NULL, sizes[i]);
+
+            uint8_t c[16];
+            /* Drive CMD9 through the real path so we test what rosco sees. */
+            sd_emu_cs_assert(&t);
+            uint8_t cmd9[6] = {0x40|9, 0, 0, 0, 0, 0xFF};
+            for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, cmd9[k]);
+            while (sd_emu_tx_pop(&t) != SD_TOKEN_BLOCK_START) { }
+            for (int k = 0; k < 16; k++) c[k] = sd_emu_tx_pop(&t);
+
+            uint32_t advertised = csd_decode_size_v2(c);
+            if (advertised > sizes[i]) {
+                printf("        %u blocks -> advertises %u (OVER)\n",
+                       sizes[i], advertised);
+                never_over = false;
+            }
+        }
+        check(never_over,
+              "advertised capacity never exceeds the image, at every "
+              "representable size");
+
+        /* The sub-512KB case. The CSD will claim 512KB because it cannot say
+         * less, so the safety property is not about the advertised number: it
+         * is that no read can ever return data that is not there. Every read
+         * must fail with the error token instead. */
+        {
+            bool all_fail = true;
+            const uint32_t tiny[] = {0, 1, 512, 1023};
+            for (size_t i = 0; i < sizeof(tiny)/sizeof(tiny[0]); i++) {
+                sd_emu_t t;
+                sd_emu_init(&t, image_read_block, NULL, tiny[i]);
+                sd_emu_cs_assert(&t);
+                uint8_t cmd17[6] = {0x40|17, 0, 0, 0, 0, 0xFF};
+                for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, cmd17[k]);
+                (void)sd_emu_tx_pop(&t);                  /* R1 */
+                if (sd_emu_tx_pop(&t) == SD_TOKEN_BLOCK_START) {
+                    all_fail = false;                     /* served data! */
+                }
+            }
+            check(all_fail,
+                  "an image too small to represent serves no data at all");
+        }
+
+        /* And the bounds check must agree with what was advertised, so a host
+         * that trusts the CSD and reads the last block succeeds. */
+        sd_emu_t t;
+        sd_emu_init(&t, image_read_block, NULL, 1500);
+        uint8_t c[16];
+        sd_emu_cs_assert(&t);
+        uint8_t cmd9[6] = {0x40|9, 0, 0, 0, 0, 0xFF};
+        for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, cmd9[k]);
+        while (sd_emu_tx_pop(&t) != SD_TOKEN_BLOCK_START) { }
+        for (int k = 0; k < 16; k++) c[k] = sd_emu_tx_pop(&t);
+        uint32_t advertised = csd_decode_size_v2(c);
+
+        sd_emu_cs_deassert(&t);
+        sd_emu_cs_assert(&t);
+        uint32_t last = advertised - 1u;
+        uint8_t cmd17[6] = {0x40|17,
+                            (uint8_t)(last >> 24), (uint8_t)(last >> 16),
+                            (uint8_t)(last >> 8),  (uint8_t)last, 0xFF};
+        for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, cmd17[k]);
+        uint8_t r1 = sd_emu_tx_pop(&t);
+        uint8_t tok = sd_emu_tx_pop(&t);
+        check(r1 == SD_R1_IDLE && tok == SD_TOKEN_BLOCK_START,
+              "the last block the CSD advertises is actually readable");
+    }
+
     printf("\n%d checks, %d failures\n", checks, failures);
     if (failures == 0) {
         printf("\nemulator statistics from this run:\n");

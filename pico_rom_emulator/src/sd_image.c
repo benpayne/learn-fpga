@@ -97,6 +97,25 @@ bool sd_image_open(void) {
     }
 
     img_blocks = (uint32_t)(size / 512u);
+
+    /* A CSD v2 can only express capacity in 512KB units, so sd_emu rounds down
+     * to that granularity. Refuse anything under 512KB outright — it would
+     * round to a zero-capacity card — and warn about a tail that will be
+     * unreachable, rather than letting the served size quietly disagree with
+     * the file on disk. */
+    if (img_blocks < 1024u) {
+        printf("[IMG] %s is under 512KB (%u blocks); the SD capacity format "
+               "cannot express it\n", SD_IMAGE_PATH, img_blocks);
+        f_close(&img_file);
+        img_blocks = 0;
+        return false;
+    }
+    if (img_blocks % 1024u != 0u) {
+        printf("[IMG] warning: %s is not a multiple of 512KB; the last %u "
+               "blocks will not be served\n",
+               SD_IMAGE_PATH, img_blocks % 1024u);
+    }
+
     img_open   = true;
     invalidate();
 
