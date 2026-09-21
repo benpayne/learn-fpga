@@ -90,11 +90,9 @@ static void core1_entry(void) {
         sd_print_dir("/rosco");
     }
 
-    /* Read wifi.cfg before the emulator starts, while core1 is the only user
-     * of the card, and hand it to core0. */
+    /* Read wifi.cfg while core1 is the only user of the card. Core0 is NOT
+     * released yet — see the note where wifi_cfg_ready is finally set. */
     sd_read_wifi_config(wifi_ssid, wifi_password, wifi_hostname);
-    __sev();
-    wifi_cfg_ready = true;
 
     if (!sd_image_open()) {
         printf("[CORE1] no disk image at %s; rosco will see an empty card\n",
@@ -120,6 +118,25 @@ static void core1_entry(void) {
            SD_SLAVE_PIN_MOSI, SD_SLAVE_PIN_SCK, SD_SLAVE_PIN_MISO,
            SD_SLAVE_PIN_CS);
     slave_running = true;
+
+    /*
+     * Only now release core0 to bring up WiFi.
+     *
+     * cyw43_arch_init() claims PIO0, DMA channels and DMA IRQs. The SD driver
+     * waits on a DMA completion IRQ, and irq_set_enabled() is per-core, so
+     * core0 reconfiguring DMA interrupts while core1 is mid-transfer leaves
+     * core1 waiting on a notification that never arrives:
+     *
+     *   Notification wait timed out in spi_transfer
+     *   assertion "success" failed: sd_spi.c, line 106, sd_spi_write
+     *
+     * Signalling right after reading wifi.cfg left a small overlap that
+     * happened not to be hit. Adding the link-map walk and the second volume
+     * mount widened it enough to fail every boot. Core1 finishing all its card
+     * work first removes the overlap rather than narrowing it again.
+     */
+    __sev();
+    wifi_cfg_ready = true;
 
     /* The hot loop. sd_slave_poll() never blocks, and sd_image_service() does
      * nothing unless a swap is pending and the bus has gone quiet - so the
