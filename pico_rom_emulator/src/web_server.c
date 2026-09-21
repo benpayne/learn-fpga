@@ -16,6 +16,10 @@
 /* Provided by main.c: the emulator runs on core1 and core0 only reports it. */
 extern bool     rosco_sd_is_running(void);
 extern uint32_t rosco_sd_image_blocks(void);
+extern void     rosco_sd_get_wire_stats(uint32_t *transactions, uint32_t *rx,
+                                        uint32_t *tx, uint32_t *commands,
+                                        uint32_t *blocks, uint32_t *unknown,
+                                        uint8_t *last_cmd);
 #include "serial_bridge.h"
 
 #include <stdio.h>
@@ -842,6 +846,10 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
                                    / 1000000ULL);
     int rssi = web_server_get_rssi();
     uint32_t blocks = rosco_sd_image_blocks();
+    uint32_t w_cs, w_rx, w_tx, w_cmds, w_blocks, w_unknown;
+    uint8_t  w_last;
+    rosco_sd_get_wire_stats(&w_cs, &w_rx, &w_tx, &w_cmds, &w_blocks,
+                            &w_unknown, &w_last);
     sd_image_stats_t st;
     sd_image_get_stats(&st);
 
@@ -856,7 +864,9 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"uptime_s\":%lu,"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
-             "\"emulator_running\":%s}",
+             "\"emulator_running\":%s,"
+             "\"wire\":{\"cs\":%lu,\"rx\":%lu,\"tx\":%lu,\"cmds\":%lu,"
+             "\"blocks\":%lu,\"unknown\":%lu,\"last_cmd\":%u}}",
              SD_IMAGE_PATH,
              (unsigned long)blocks,
              (unsigned long)(blocks / 2u),
@@ -865,7 +875,10 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)uptime_s,
              rssi,
              sd_is_present() ? "true" : "false",
-             rosco_sd_is_running() ? "true" : "false");
+             rosco_sd_is_running() ? "true" : "false",
+             (unsigned long)w_cs, (unsigned long)w_rx, (unsigned long)w_tx,
+             (unsigned long)w_cmds, (unsigned long)w_blocks,
+             (unsigned long)w_unknown, (unsigned)w_last);
 
     send_json(tpcb, conn, "200 OK", json);
 }

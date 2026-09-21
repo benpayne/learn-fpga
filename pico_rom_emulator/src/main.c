@@ -76,6 +76,26 @@ uint32_t rosco_sd_image_blocks(void) {
     return sd_image_num_blocks();
 }
 
+/*
+ * Wire activity, for bring-up against real rosco hardware.
+ *
+ * Without these the only signal is "rosco sees a card" or "it doesn't", which
+ * cannot distinguish no clock edges at all (wiring, level shifters, wrong pin)
+ * from edges that never frame a command (bit alignment, clock polarity) from
+ * commands that parse but whose reads fail (protocol or image).
+ */
+void rosco_sd_get_wire_stats(uint32_t *transactions, uint32_t *rx, uint32_t *tx,
+                             uint32_t *commands, uint32_t *blocks,
+                             uint32_t *unknown, uint8_t *last_cmd) {
+    if (transactions) *transactions = slave.stat_transactions;
+    if (rx)           *rx           = slave.stat_rx_bytes;
+    if (tx)           *tx           = slave.stat_tx_bytes;
+    if (commands)     *commands     = emu.stat_commands;
+    if (blocks)       *blocks       = emu.stat_blocks_read;
+    if (unknown)      *unknown      = emu.stat_unknown_cmds;
+    if (last_cmd)     *last_cmd     = emu.stat_last_cmd;
+}
+
 /* ---------------------------------------------------------------- core 1 */
 
 static void core1_entry(void) {
@@ -141,9 +161,36 @@ static void core1_entry(void) {
     /* The hot loop. sd_slave_poll() never blocks, and sd_image_service() does
      * nothing unless a swap is pending and the bus has gone quiet - so the
      * cost of checking it every pass is a compare against a flag. */
+    uint32_t last_reported_cmds = 0;
+    bool     seen_first_edge = false;
+    absolute_time_t next_report = make_timeout_time_ms(1000);
+
     while (true) {
         sd_slave_poll(&slave);
         sd_image_service(slave.cs_active);
+
+        /* Bring-up telemetry. Costs a compare per pass and turns "rosco does
+         * not see the card" into something with a direction. */
+        if (!seen_first_edge && slave.stat_rx_bytes > 0) {
+            seen_first_edge = true;
+            printf("[WIRE] first activity from the host: CS asserted, "
+                   "%lu bytes clocked\n", (unsigned long)slave.stat_rx_bytes);
+        }
+        if (time_reached(next_report)) {
+            next_report = make_timeout_time_ms(1000);
+            if (emu.stat_commands != last_reported_cmds) {
+                last_reported_cmds = emu.stat_commands;
+                printf("[WIRE] cs=%lu rx=%lu tx=%lu cmds=%lu blocks=%lu "
+                       "unknown=%lu last=0x%02X\n",
+                       (unsigned long)slave.stat_transactions,
+                       (unsigned long)slave.stat_rx_bytes,
+                       (unsigned long)slave.stat_tx_bytes,
+                       (unsigned long)emu.stat_commands,
+                       (unsigned long)emu.stat_blocks_read,
+                       (unsigned long)emu.stat_unknown_cmds,
+                       emu.stat_last_cmd);
+            }
+        }
     }
 }
 
