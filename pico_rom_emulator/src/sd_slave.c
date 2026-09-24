@@ -20,8 +20,22 @@
 
 #include "sd_slave.h"
 
+#include "pico/stdlib.h"     /* get_absolute_time / to_ms_since_boot */
 #include "hardware/gpio.h"
 #include "sd_slave.pio.h"
+
+/* How long CS may sit low with no clock edges before we conclude the host is
+ * not there. rosco's longest legitimate gap inside a transaction is orders of
+ * magnitude shorter than this. */
+#define HOST_IDLE_MS 1500
+
+static void miso_drive(sd_slave_t *s, bool drive) {
+    if (s->miso_driven == drive) {
+        return;
+    }
+    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, drive);
+    s->miso_driven = drive;
+}
 
 static void bus_release(sd_slave_t *s) {
     /*
@@ -56,7 +70,7 @@ static void bus_release(sd_slave_t *s) {
      */
     pio_sm_set_enabled(s->pio, s->sm, false);
     pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));   /* park high */
-    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, true);
+    miso_drive(s, true);
     pio_sm_clear_fifos(s->pio, s->sm);
 }
 
@@ -72,7 +86,12 @@ static void bus_acquire(sd_slave_t *s) {
      * anyway: restart left the output register holding the last bit shifted
      * out, and the host may clock before the program's first OUT. */
     pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+    miso_drive(s, true);
     pio_sm_set_enabled(s->pio, s->sm, true);
+}
+
+bool sd_slave_bus_busy(const sd_slave_t *s) {
+    return s->cs_active && !s->host_absent;
 }
 
 bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
@@ -88,7 +107,10 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     s->pin_sck  = SD_SLAVE_PIN_SCK;
     s->pin_miso = SD_SLAVE_PIN_MISO;
     s->pin_cs   = SD_SLAVE_PIN_CS;
-    s->cs_active = false;
+    s->cs_active   = false;
+    s->miso_driven = false;
+    s->host_absent = false;
+    s->last_activity_ms = 0;
     s->stat_transactions = 0;
     s->stat_rx_bytes = 0;
     s->stat_tx_bytes = 0;
@@ -142,11 +164,30 @@ void sd_slave_poll(sd_slave_t *s) {
         return;   /* SM is stopped; nothing can be in flight */
     }
 
+    /* CS is low. Believe it only while clocks are arriving — see host_absent in
+     * the header. Releasing MISO here is what stops us back-powering an
+     * unpowered host through its input protection diodes. */
+    if (!s->host_absent) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if ((now - s->last_activity_ms) > HOST_IDLE_MS) {
+            s->host_absent = true;
+            miso_drive(s, false);
+            printf("[WIRE] CS low but no clocks for %dms — host looks absent, "
+                   "releasing MISO\n", HOST_IDLE_MS);
+        }
+    }
+
     /* Drain everything the wire has delivered. With in_shiftdir = left and an
      * autopush threshold of 8, the byte lands in the low 8 bits. */
     while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
         uint8_t b = (uint8_t)(pio_sm_get(s->pio, s->sm) & 0xFFu);
         s->stat_rx_bytes++;
+        s->last_activity_ms = to_ms_since_boot(get_absolute_time());
+        if (s->host_absent) {
+            /* Clocks are arriving after all: take the bus back. */
+            s->host_absent = false;
+            miso_drive(s, true);
+        }
         sd_emu_rx_byte(s->emu, b);
     }
 

@@ -272,7 +272,7 @@ static void core1_entry(void) {
 
     while (true) {
         sd_slave_poll(&slave);
-        sd_image_service(slave.cs_active);
+        sd_image_service(sd_slave_bus_busy(&slave));
 
         /* Bring-up telemetry. Costs a compare per pass and turns "rosco does
          * not see the card" into something with a direction. */

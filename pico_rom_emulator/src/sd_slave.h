@@ -45,6 +45,27 @@ typedef struct {
     uint      offset;
     uint      pin_mosi, pin_sck, pin_miso, pin_cs;
     bool      cs_active;        /* mirrors the last CS level we acted on */
+
+    /*
+     * Host-presence tracking.
+     *
+     * Two problems share one answer. Holding MISO driven high (needed so
+     * wait_for_card() always sees 0xFF) pushes current through the host's input
+     * protection diodes into its 5V rail whenever the host is unpowered — back
+     * powering, and a known cause of odd reset behaviour. And with passive
+     * resistor dividers on the host-driven lines, an unpowered host pulls CS to
+     * ground through the lower resistor, which beats the RP2040's ~50k internal
+     * pull-up: CS then reads ASSERTED forever, so the emulator would sit
+     * permanently mid-transaction and never release the card for an upload.
+     *
+     * So CS low is only believed while clocks are actually arriving. Chip select
+     * held low with no edges for host_idle_ms means the host is absent: MISO is
+     * released to high-Z and the bus is reported idle. Any CS edge or any byte
+     * received brings it straight back.
+     */
+    bool      miso_driven;
+    bool      host_absent;
+    uint32_t  last_activity_ms;
     sd_emu_t *emu;
 
     /*
@@ -81,5 +102,10 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu);
  * anyway. Lateness costs a retry, never correctness.
  */
 void sd_slave_poll(sd_slave_t *s);
+
+/* True when the bus should be considered busy: CS asserted AND the host looks
+ * alive. Pass this to sd_image_service() rather than cs_active, or an absent
+ * host holding CS low through a divider would block image swaps forever. */
+bool sd_slave_bus_busy(const sd_slave_t *s);
 
 #endif /* SD_SLAVE_H */
