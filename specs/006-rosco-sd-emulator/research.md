@@ -189,3 +189,96 @@ the other.
   Nothing in use needs a newer one; the PIO API, cyw43 and lwIP are stable across 2.x. The
   reason to revisit would be moving to an RP2350/Pico 2, which would be worth doing before
   board bring-up rather than after. `build.sh` pins the version in one place.
+
+---
+
+## R10: First hardware bring-up on rosco r1.23 (2026-09-24)
+
+### The PIO slave works
+
+First run with rosco connected, via a TXS0108E level shifter:
+
+    cs=16  rx=26896  tx=148  cmds=140  blocks=0  unknown=96  last=0x3B
+
+`cmds=140` is the result that mattered. The PIO program — never previously
+tested against a real clock edge — frames bytes correctly against a bit-banged
+68k. Clock polarity, bit alignment, CS framing and the shifters are all good,
+and `last=0x3B` (CMD59) is the final step of `BBSD_initialize`, so rosco gets a
+long way in. Both datasheet assumptions in `sd_slave.c` held: `SM_RESTART` does
+not reset the PC, and `pio_sm_exec` works while the SM is disabled.
+
+### Spurious command frames
+
+`unknown=96` of 140. Framing is a heuristic — any byte matching `01xxxxxx`
+opens a frame — so line activity manufactures commands. Answering them was the
+damaging part: an illegal-command R1 went into the TX queue, injecting a junk
+byte into data rosco was reading.
+
+Fixed by answering unimplemented commands with **silence**, so a spurious frame
+contributes nothing and MISO keeps reading 0xFF, which the host polls through
+anyway. Also rejecting frames whose final byte has the end bit clear (every
+real frame ends `CRC7 << 1 | 1`).
+
+Notably `badend=0` on the next run, with `last_cmd=63` — a command byte of
+`0x7F` followed by `0xFF` filler. That is a shifted view of an idle-high line,
+not random noise, so these frames are structured rather than thermal.
+
+### R11: The SD bus is disturbed by rosco *clocking*, not by its presence
+
+Three boots, same wiring, only rosco's state differing:
+
+| rosco | ACMD41 retries | CRC errors | Outcome |
+|---|---|---|---|
+| off | 7 | 1 on CMD0 | boots, marginal |
+| on, idle | **2** | none | cleanest boot observed |
+| on, clocking | — | — | DMA timeout, core1 dies |
+
+Two things follow, and both contradicted a theory held at the time:
+
+**5 V on `VCCB` is not harmful — it is better.** The concern that `VCCA` (3.3 V)
+above an unpowered `VCCB` violates the TXS0108E's requirements was applied to
+the wrong symptom. It does not cause the failure; it appears to explain the
+*marginality* when rosco is off (7 retries, a CRC error), since that is the
+unspecified state. Rosco powered and idle is the healthiest configuration.
+
+**The failure is rosco actively switching.** `VCCA` is the Pico's 3V3 rail,
+which is also its GPIO supply, so the shifter's one-shot drivers spiking current
+on ~215k edges sag the rail or move the ground reference, and SPI1 to the SD
+card loses margin until a DMA transfer times out.
+
+This is not merely a boot-order problem, which is how it was first filed.
+During a real block read rosco asserts CS, sends CMD17, then **polls
+continuously while the Pico reads the SD card** — so the Pico's SD access
+happens precisely while rosco clocks. The failing condition recurs on every
+block, at runtime.
+
+Remedies, in order of preference:
+
+1. Decoupling at the shifter: 100 nF at `VCCA`–GND against the pins, 10 uF
+   bulk, 100 nF at `VCCB`–GND.
+2. A second short, thick ground wire between rosco and the Pico. One thin
+   breadboard jumper is a shared impedance carrying rosco's SPI return current.
+3. **Resistor dividers instead of the shifter** on the three rosco->Pico lines
+   (1k series, 2k to ground, giving 3.33 V), with MISO direct. Passive, so they
+   draw nothing from the Pico's 3V3 and remove the noise mechanism rather than
+   decoupling it. Thevenin ~667 ohm against ~1 us edges is irrelevant.
+
+A non-LV buffer (HC/HCT/AHC/LS) cannot substitute: those are not 5 V tolerant
+when powered at 3.3 V, and powering them at 5 V puts 5 V on the Pico's inputs.
+5 V tolerance at 3.3 V VCC is exactly what the LVC family provides.
+
+### R12: One SD timeout used to cost a physical replug
+
+`spi_transfer()` returned false cleanly on timeout, but `sd_spi_write()` did
+`myASSERT(success)` and panicked core1. Core0 then skipped `web_server_init()`
+and called `web_server_poll()` -> `cyw43_arch_poll()` on an uninitialised
+stack, faulting too. With both cores dead USB went unserviced, so even the
+1200-baud BOOTSEL touch was unavailable.
+
+Both ends fixed (either alone would have kept the board reachable): the SD write
+returns `SPI_FILL_CHAR` and reports instead of asserting, and `web_server_poll()`
+returns early until cyw43 has actually initialised.
+
+Related: `stty -F /dev/ttyACM0 1200` reboots the board into BOOTSEL —
+`PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE` defaults to 1 in SDK 2.0.0. No root,
+unlike `picotool reboot -f -u`. Wrapped in `flash.sh`.
