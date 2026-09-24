@@ -180,6 +180,11 @@ static uint8_t current_r1(const sd_emu_t *e) {
 static uint8_t block_buf[512];
 
 static void serve_block(sd_emu_t *e, uint32_t block) {
+    /* Record the request whether or not it succeeds. */
+    e->lba_log[e->lba_log_next % SD_EMU_LBA_LOG] = block;
+    e->lba_log_next = (uint8_t)((e->lba_log_next + 1) % SD_EMU_LBA_LOG);
+    if (e->lba_log_count < SD_EMU_LBA_LOG) e->lba_log_count++;
+
     if (block >= e->num_blocks || e->read_block == NULL) {
         /* Data error token: bit 0 = error. rosco's wait_for_block_start() sees
          * a non-0xFF byte that is not 0xFE and gives up cleanly. */

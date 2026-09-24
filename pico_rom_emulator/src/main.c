@@ -89,6 +89,15 @@ void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors) {
     if (read_errors) *read_errors = emu.stat_read_errors;
 }
 
+/* Block numbers the host requested, oldest first. */
+void rosco_sd_get_lba_log(char *dst, int cap) {
+    int p = 0; dst[0] = '\0';
+    for (int i = 0; i < emu.lba_log_count && p < cap - 12; i++) {
+        p += snprintf(dst + p, cap - p, "%s%lu", p ? " " : "",
+                      (unsigned long)emu.lba_log[i]);
+    }
+}
+
 /* Recent CS transactions as "bytes/cmds" pairs. ~100/0 means wait_for_card()
  * timed out and the command that would have followed was never sent. */
 void rosco_sd_get_txn_log(char *dst, int cap) {

@@ -76,6 +76,14 @@ typedef struct {
     uint8_t  unknown_log[SD_EMU_UNKNOWN_LOG][6];
     uint8_t  unknown_log_count;   /* frames stored, capped at the array size */
     uint8_t  unknown_log_next;    /* write cursor */
+
+    /* Block numbers the host has asked for, in order. Which LBAs a host reads
+     * says what it was looking for and whether it found it — a boot sector, a
+     * FAT sector and a root-directory sector look completely different. */
+#define SD_EMU_LBA_LOG 24
+    uint32_t lba_log[SD_EMU_LBA_LOG];
+    uint8_t  lba_log_count;
+    uint8_t  lba_log_next;
 } sd_emu_t;
 
 /* Set up the emulator over an image of num_blocks 512-byte blocks. */
