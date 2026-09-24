@@ -126,6 +126,34 @@ static void build_csd(const sd_emu_t *e, uint8_t csd[16]) {
     csd[15] = 0x01;                        /* CRC7 << 1 | 1; rosco ignores it */
 }
 
+/*
+ * CID — card identification, 16 bytes, returned by CMD10 the same way CMD9
+ * returns the CSD: R1, then a 0xFE token, then the register, then two CRC bytes.
+ *
+ * Every field here is cosmetic. Nothing in rosco's driver interprets the CID;
+ * it only needs the transfer to complete. Real values are used anyway so a
+ * capture looks like a plausible card rather than a block of zeroes.
+ */
+static void build_cid(uint8_t cid[16]) {
+    memset(cid, 0, 16);
+    cid[0]  = 0x02;                 /* MID: arbitrary manufacturer          */
+    cid[1]  = 'R';                  /* OID                                   */
+    cid[2]  = 'P';
+    cid[3]  = 'P';                  /* PNM: "PICOE" (Pico Emulator)          */
+    cid[4]  = 'I';
+    cid[5]  = 'C';
+    cid[6]  = 'O';
+    cid[7]  = 'E';
+    cid[8]  = 0x10;                 /* PRV 1.0                               */
+    cid[9]  = 0x00;                 /* PSN                                   */
+    cid[10] = 0x06;
+    cid[11] = 0x00;
+    cid[12] = 0x06;
+    cid[13] = 0x01;                 /* MDT: reserved nibble + year high      */
+    cid[14] = 0x69;                 /*      year/month                       */
+    cid[15] = 0x01;                 /* CRC7 << 1 | 1; rosco ignores it       */
+}
+
 /* --------------------------------------------------------------- commands */
 
 static void respond_r1(sd_emu_t *e, uint8_t r1) {
@@ -215,6 +243,23 @@ static void execute_command(sd_emu_t *e) {
                          0x00, 0x00,
                          (uint8_t)((arg >> 8) & 0x0F),   /* voltage accepted */
                          (uint8_t)(arg & 0xFF));         /* check pattern    */
+        break;
+
+    case 10:  /* SEND_CID.
+               * Measured on rosco hardware: after BBSD_initialize() completes
+               * through CMD59, rosco asks for the CID four times. Without a
+               * reply it gives up and never issues a CMD17, so no block was
+               * ever read. This was the actual reason the card "did not work"
+               * once the wire was clean. */
+        {
+            uint8_t cid[16];
+            build_cid(cid);
+            respond_r1(e, current_r1(e));
+            txq_push(e, SD_TOKEN_BLOCK_START);
+            txq_push_n(e, cid, 16);
+            txq_push(e, 0xFF);   /* CRC */
+            txq_push(e, 0xFF);
+        }
         break;
 
     case 9:   /* SEND_CSD */
