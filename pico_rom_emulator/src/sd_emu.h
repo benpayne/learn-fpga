@@ -57,6 +57,7 @@ typedef struct {
     uint32_t stat_read_errors;
     uint32_t stat_unknown_cmds;
     uint32_t stat_bad_endbit;      /* frames rejected: end bit not set */
+    uint32_t stat_byte_addressed;  /* CMD17 args that look like byte offsets */
     uint8_t  stat_last_cmd;
 
     /* Per-index command histogram. With a heuristic framing rule, knowing

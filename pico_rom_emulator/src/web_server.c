@@ -21,7 +21,8 @@ extern void     rosco_sd_get_wire_stats(uint32_t *transactions, uint32_t *rx,
                                         uint32_t *blocks, uint32_t *unknown,
                                         uint8_t *last_cmd);
 extern void     rosco_sd_get_wire_stats2(uint32_t *bad_endbit,
-                                         uint32_t *read_errors);
+                                         uint32_t *read_errors,
+                                         uint32_t *byte_addressed);
 extern void     rosco_sd_get_cmd_hist(uint16_t *dst, int n);
 extern void     rosco_sd_get_unknown_log(char *dst, int cap);
 extern void     rosco_sd_get_txn_log(char *dst, int cap);
@@ -882,7 +883,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
     rosco_sd_get_wire_stats(&w_cs, &w_rx, &w_tx, &w_cmds, &w_blocks,
                             &w_unknown, &w_last);
     uint32_t w_badend, w_rderr;
-    rosco_sd_get_wire_stats2(&w_badend, &w_rderr);
+    uint32_t w_byteaddr;
+    rosco_sd_get_wire_stats2(&w_badend, &w_rderr, &w_byteaddr);
 
     /* Command histogram as "CMD0:20 CMD8:1 ..." — compact enough to sit in the
      * status JSON, and the only way to see which indices actually arrive. */
@@ -927,7 +929,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"emulator_running\":%s,"
              "\"wire\":{\"cs\":%lu,\"rx\":%lu,\"tx\":%lu,\"cmds\":%lu,"
              "\"blocks\":%lu,\"unknown\":%lu,\"badend\":%lu,"
-             "\"rderr\":%lu,\"last_cmd\":%u,\"hist\":\"%s\","
+             "\"rderr\":%lu,\"byteaddr\":%lu,\"last_cmd\":%u,\"hist\":\"%s\","
              "\"unknown_frames\":\"%s\","
              "\"txns\":\"%s\",\"lbas\":\"%s\"}}",
              SD_IMAGE_PATH,
@@ -942,7 +944,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)w_cs, (unsigned long)w_rx, (unsigned long)w_tx,
              (unsigned long)w_cmds, (unsigned long)w_blocks,
              (unsigned long)w_unknown, (unsigned long)w_badend,
-             (unsigned long)w_rderr, (unsigned)w_last, hist, ulog, tlog, llog);
+             (unsigned long)w_rderr, (unsigned long)w_byteaddr,
+             (unsigned)w_last, hist, ulog, tlog, llog);
 
     send_json(tpcb, conn, "200 OK", json);
 }

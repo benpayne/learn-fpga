@@ -185,6 +185,25 @@ static void serve_block(sd_emu_t *e, uint32_t block) {
     e->lba_log_next = (uint8_t)((e->lba_log_next + 1) % SD_EMU_LBA_LOG);
     if (e->lba_log_count < SD_EMU_LBA_LOG) e->lba_log_count++;
 
+    /*
+     * Detect a host that has decided we are an SD v1 card.
+     *
+     * We advertise SDHC, so CMD17's argument is a block index. A host that
+     * concluded v1 — which rosco does if CMD8's R1 comes back with the
+     * ILLEGAL_COMMAND bit, including from a garbage read while we were
+     * rebooting — sends a BYTE offset instead, i.e. block << 9.
+     *
+     * This must be detected rather than guessed at. Reinterpreting the argument
+     * would risk serving plausible-looking wrong data: with byte addressing,
+     * block 1 arrives as 512 and would be served as block 512. Failing the read
+     * is recoverable; silently returning the wrong sector to a filesystem is
+     * not. So the suspicion is counted and reported, and the read still fails.
+     */
+    if (block >= e->num_blocks && (block & 0x1FFu) == 0 &&
+        (block >> 9) < e->num_blocks) {
+        e->stat_byte_addressed++;
+    }
+
     if (block >= e->num_blocks || e->read_block == NULL) {
         /* Data error token: bit 0 = error. rosco's wait_for_block_start() sees
          * a non-0xFF byte that is not 0xFE and gives up cleanly. */
@@ -365,6 +384,7 @@ void sd_emu_reset_stats(sd_emu_t *e) {
     e->stat_read_errors  = 0;
     e->stat_unknown_cmds = 0;
     e->stat_bad_endbit   = 0;
+    e->stat_byte_addressed = 0;
     e->stat_last_cmd     = 0;
     memset(e->stat_cmd_count, 0, sizeof(e->stat_cmd_count));
     e->unknown_log_count = 0;

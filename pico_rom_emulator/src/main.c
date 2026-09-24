@@ -85,9 +85,11 @@ uint32_t rosco_sd_image_blocks(void) {
  * from edges that never frame a command (bit alignment, clock polarity) from
  * commands that parse but whose reads fail (protocol or image).
  */
-void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors) {
-    if (bad_endbit)  *bad_endbit  = emu.stat_bad_endbit;
-    if (read_errors) *read_errors = emu.stat_read_errors;
+void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors,
+                              uint32_t *byte_addressed) {
+    if (bad_endbit)      *bad_endbit      = emu.stat_bad_endbit;
+    if (read_errors)     *read_errors     = emu.stat_read_errors;
+    if (byte_addressed)  *byte_addressed  = emu.stat_byte_addressed;
 }
 
 /* Block numbers the host requested, oldest first. */
