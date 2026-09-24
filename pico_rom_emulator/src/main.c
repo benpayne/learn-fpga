@@ -136,8 +136,33 @@ static void core1_entry(void) {
     sleep_ms(2000);
     printf("[CORE1] SD card emulator starting\n");
 
-    if (!sd_init()) {
-        printf("[CORE1] SD card init failed - nothing to serve\n");
+    /*
+     * Retry the card, because the common failure here is transient.
+     *
+     * rosco's reset can brown the Pico out (a power-integrity issue on the
+     * shifter rails, still open), and the Pico then reboots WHILE rosco is
+     * hammering its SD bus — which is exactly the condition that makes the
+     * Pico's own SD init fail. One attempt meant coming up with no card, hence
+     * no wifi.cfg, hence no WiFi and no way to read the counters without a
+     * reflash. Every debug cycle cost one.
+     *
+     * rosco gives up after a few hundred milliseconds, so waiting and trying
+     * again usually succeeds.
+     */
+    bool card_ok = false;
+    for (int attempt = 1; attempt <= 6 && !card_ok; attempt++) {
+        if (sd_init()) {
+            card_ok = true;
+            break;
+        }
+        printf("[CORE1] SD init failed (attempt %d of 6); retrying in 1.5s\n",
+               attempt);
+        sleep_ms(1500);
+    }
+
+    if (!card_ok) {
+        printf("[CORE1] SD card unavailable after 6 attempts - nothing to "
+               "serve\n");
     } else {
         sd_print_dir("/");
         sd_print_dir("/rosco");
@@ -147,7 +172,15 @@ static void core1_entry(void) {
      * released yet — see the note where wifi_cfg_ready is finally set. */
     sd_read_wifi_config(wifi_ssid, wifi_password, wifi_hostname);
 
-    if (!sd_image_open()) {
+    bool img_ok = false;
+    for (int attempt = 1; attempt <= 3 && !img_ok; attempt++) {
+        if (sd_image_open()) { img_ok = true; break; }
+        printf("[CORE1] image open failed (attempt %d of 3); retrying\n",
+               attempt);
+        sleep_ms(1000);
+    }
+
+    if (!img_ok) {
         printf("[CORE1] no disk image at %s; rosco will see an empty card\n",
                SD_IMAGE_PATH);
     } else {

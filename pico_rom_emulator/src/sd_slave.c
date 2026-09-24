@@ -46,8 +46,13 @@ static void bus_release(sd_slave_t *s) {
      * than the whole command.
      *
      * Trade-off: a real card releases MISO when deselected, so this would
-     * contend with a second device on CS1 sharing the line. rosco defines
-     * SPI_CS1_B but nothing here uses it. Revisit if a CS1 device appears.
+     * contend with a second device on CS1 sharing the line. Confirmed safe by
+     * reading rosco's firmware: stage1 and stage2 never call
+     * BBSPI_assert_cs1/deassert_cs1, and BBSPI_initialize only configures the
+     * CS1 pin as an output (bbspi.c:29) without driving it. CS1 is reachable
+     * only by a user program calling the SPI trap (TRAP #13, fn 6-14). If a
+     * second device is ever fitted to J4, release MISO to high-Z while CS1 is
+     * low instead of unconditionally holding it.
      */
     pio_sm_set_enabled(s->pio, s->sm, false);
     pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));   /* park high */
