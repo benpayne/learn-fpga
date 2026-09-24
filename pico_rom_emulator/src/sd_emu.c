@@ -359,6 +359,20 @@ void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
     e->num_blocks = (num_blocks / 1024u) * 1024u;
 }
 
+void sd_emu_reset_stats(sd_emu_t *e) {
+    e->stat_commands     = 0;
+    e->stat_blocks_read  = 0;
+    e->stat_read_errors  = 0;
+    e->stat_unknown_cmds = 0;
+    e->stat_bad_endbit   = 0;
+    e->stat_last_cmd     = 0;
+    memset(e->stat_cmd_count, 0, sizeof(e->stat_cmd_count));
+    e->unknown_log_count = 0;
+    e->unknown_log_next  = 0;
+    e->lba_log_count     = 0;
+    e->lba_log_next      = 0;
+}
+
 void sd_emu_cs_assert(sd_emu_t *e) {
     /* Only framing resets. Whether the card has completed ACMD41 must survive:
      * rosco raises and drops CS repeatedly across a single init sequence. */

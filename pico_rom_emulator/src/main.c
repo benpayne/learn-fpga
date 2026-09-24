@@ -42,6 +42,7 @@
 #include "sd_slave.h"
 #include "web_server.h"
 #include "serial_bridge.h"
+#include "rosco_reset.h"
 
 static sd_emu_t   emu;
 static sd_slave_t slave;
@@ -90,6 +91,18 @@ void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors) {
 }
 
 /* Block numbers the host requested, oldest first. */
+/* Zero every counter, then reset rosco — so a capture covers exactly one boot
+ * of the host and nothing from before it. */
+void rosco_sd_reset_host(uint32_t hold_ms) {
+    sd_emu_reset_stats(&emu);
+    slave.stat_transactions = 0;
+    slave.stat_rx_bytes     = 0;
+    slave.stat_tx_bytes     = 0;
+    slave.txn_log_count     = 0;
+    slave.txn_log_next      = 0;
+    rosco_reset_pulse(hold_ms);
+}
+
 void rosco_sd_get_lba_log(char *dst, int cap) {
     int p = 0; dst[0] = '\0';
     for (int i = 0; i < emu.lba_log_count && p < cap - 12; i++) {
@@ -213,6 +226,8 @@ static void core1_entry(void) {
     }
 
     sd_emu_init(&emu, sd_image_read_block, NULL, sd_image_num_blocks());
+
+    rosco_reset_init();
 
     if (!sd_slave_init(&slave, pio0, &emu)) {
         printf("[CORE1] no PIO state machine available - cannot continue\n");

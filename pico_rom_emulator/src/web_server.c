@@ -26,6 +26,7 @@ extern void     rosco_sd_get_cmd_hist(uint16_t *dst, int n);
 extern void     rosco_sd_get_unknown_log(char *dst, int cap);
 extern void     rosco_sd_get_txn_log(char *dst, int cap);
 extern void     rosco_sd_get_lba_log(char *dst, int cap);
+extern void     rosco_sd_reset_host(uint32_t hold_ms);
 #include "serial_bridge.h"
 
 #include <stdio.h>
@@ -583,7 +584,16 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             handle_not_found(tpcb, conn);
         }
     } else if (strcmp(conn->method, "POST") == 0) {
-        if (strcmp(conn->path, "/reset") == 0) {
+        if (strcmp(conn->path, "/rosco/reset") == 0) {
+            /* Zero the counters and reset the host, so what follows is exactly
+             * one boot. This is why the endpoint does both. */
+            uint32_t hold = 0;
+            const char *h = strstr(conn->body_buf, "\"hold_ms\"");
+            if (h) { h += 9; while (*h == ' ' || *h == ':') h++; hold = (uint32_t)atoi(h); }
+            rosco_sd_reset_host(hold);
+            send_json(tpcb, conn, "200 OK",
+                      "{\"ok\":true,\"action\":\"counters zeroed, rosco reset\"}");
+        } else if (strcmp(conn->path, "/reset") == 0) {
             handle_post_reset(tpcb, conn);
         } else if (strcmp(conn->path, "/serial") == 0) {
             handle_post_serial(tpcb, conn);

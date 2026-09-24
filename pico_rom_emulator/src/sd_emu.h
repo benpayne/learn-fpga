@@ -90,6 +90,10 @@ typedef struct {
 void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
                  uint32_t num_blocks);
 
+/* Zero the diagnostic counters and logs without disturbing card state. Used
+ * before resetting the host so a capture covers exactly one boot. */
+void sd_emu_reset_stats(sd_emu_t *e);
+
 /* Chip select went low: a transaction is starting. Card state (idle/ready)
  * survives this; only per-transaction framing is cleared. */
 void sd_emu_cs_assert(sd_emu_t *e);
