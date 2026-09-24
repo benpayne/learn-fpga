@@ -89,6 +89,17 @@ void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors) {
     if (read_errors) *read_errors = emu.stat_read_errors;
 }
 
+/* Raw bytes of recent unimplemented frames, as "4a.00.00.00.00.ff ..." */
+void rosco_sd_get_unknown_log(char *dst, int cap) {
+    int p = 0;
+    dst[0] = '\0';
+    for (int i = 0; i < emu.unknown_log_count && p < cap - 24; i++) {
+        const uint8_t *f = emu.unknown_log[i];
+        p += snprintf(dst + p, cap - p, "%s%02x.%02x.%02x.%02x.%02x.%02x",
+                      p ? " " : "", f[0], f[1], f[2], f[3], f[4], f[5]);
+    }
+}
+
 /* Copies the per-index command histogram out for /status. */
 void rosco_sd_get_cmd_hist(uint16_t *dst, int n) {
     for (int i = 0; i < n && i < 64; i++) {

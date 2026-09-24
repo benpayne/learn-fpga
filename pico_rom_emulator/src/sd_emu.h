@@ -62,6 +62,20 @@ typedef struct {
     /* Per-index command histogram. With a heuristic framing rule, knowing
      * WHICH indices arrive is the difference between diagnosing and guessing. */
     uint16_t stat_cmd_count[64];
+
+    /*
+     * Raw bytes of recent frames whose index is not implemented.
+     *
+     * The histogram was still not enough: it reported CMD10 four times, which
+     * looked like a real request for the CID, but CMD10 appears nowhere in
+     * rosco's drivers. Only the actual bytes can distinguish a genuine command
+     * from data that happened to frame. Keeps the most recent frames; 6 bytes
+     * each, oldest overwritten.
+     */
+#define SD_EMU_UNKNOWN_LOG 8
+    uint8_t  unknown_log[SD_EMU_UNKNOWN_LOG][6];
+    uint8_t  unknown_log_count;   /* frames stored, capped at the array size */
+    uint8_t  unknown_log_next;    /* write cursor */
 } sd_emu_t;
 
 /* Set up the emulator over an image of num_blocks 512-byte blocks. */

@@ -201,6 +201,18 @@ static void serve_block(sd_emu_t *e, uint32_t block) {
     e->stat_blocks_read++;
 }
 
+/* Keep the raw bytes of a frame we are not going to answer. */
+static void log_unknown(sd_emu_t *e) {
+    uint8_t slot = e->unknown_log_next % SD_EMU_UNKNOWN_LOG;
+    for (int i = 0; i < 6; i++) {
+        e->unknown_log[slot][i] = e->cmd[i];
+    }
+    e->unknown_log_next = (uint8_t)((e->unknown_log_next + 1) % SD_EMU_UNKNOWN_LOG);
+    if (e->unknown_log_count < SD_EMU_UNKNOWN_LOG) {
+        e->unknown_log_count++;
+    }
+}
+
 static void execute_command(sd_emu_t *e) {
     uint8_t  cmd = e->cmd[0] & 0x3F;
     uint32_t arg = ((uint32_t)e->cmd[1] << 24) | ((uint32_t)e->cmd[2] << 16) |
@@ -227,6 +239,7 @@ static void execute_command(sd_emu_t *e) {
             /* Silence, not a response — see the note on the plain-command
              * default below. */
             e->stat_unknown_cmds++;
+            log_unknown(e);
             return;
         }
     }
@@ -318,6 +331,7 @@ static void execute_command(sd_emu_t *e) {
          * lost.
          */
         e->stat_unknown_cmds++;
+        log_unknown(e);
         break;
     }
 }
