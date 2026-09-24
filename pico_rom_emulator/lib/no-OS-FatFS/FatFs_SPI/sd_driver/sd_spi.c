@@ -103,7 +103,22 @@ uint8_t sd_spi_write(sd_card_t *pSD, const uint8_t value) {
     myASSERT(1 == num);
 #else
     bool success = spi_transfer(pSD->spi, &value, &received, 1);
-    myASSERT(success);
+    /* LOCAL MODIFICATION (feature 006): report, do not panic.
+     *
+     * myASSERT(success) here took the whole firmware down on a single DMA
+     * completion timeout. Core1 panicked, core0 then faulted polling an
+     * uninitialised network stack, USB stopped being serviced, and recovery
+     * needed a physical BOOTSEL replug — during hardware bring-up, where the
+     * ability to read status and reflash over USB is exactly what you need
+     * when something has just gone wrong.
+     *
+     * The caller already handles a bad byte: SPI_FILL_CHAR reads as a
+     * non-responding card, which propagates up as FR_DISK_ERR / FR_NOT_READY
+     * and gets reported. Staying alive to say so beats asserting. */
+    if (!success) {
+        DBG_PRINTF("sd_spi_write: SPI transfer failed (DMA timeout)\n");
+        return SPI_FILL_CHAR;
+    }
 #endif
     return received;
 }

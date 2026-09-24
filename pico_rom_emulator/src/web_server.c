@@ -124,6 +124,9 @@ typedef struct {
 
 static struct tcp_pcb *http_listen_pcb = NULL;
 static bool           wifi_connected = false;
+/* True only once cyw43_arch_init() has succeeded. web_server_poll() must not
+ * touch the stack before that — see the note there. */
+static bool           web_server_started = false;
 static absolute_time_t boot_time;
 
 // ---------------------------------------------------------------------------
@@ -212,6 +215,7 @@ bool web_server_init(const char *ssid, const char *password,
         return false;
     }
 
+    web_server_started = true;   /* the stack exists now; polling is legal */
     cyw43_arch_enable_sta_mode();
 
     // Set hostname for mDNS
@@ -263,6 +267,7 @@ bool web_server_init(const char *ssid, const char *password,
     tcp_accept(http_listen_pcb, http_accept_cb);
 
     printf("[HTTP] Server listening on port %d\n", HTTP_PORT);
+    web_server_started = true;
     return true;
 }
 
@@ -271,6 +276,15 @@ bool web_server_init(const char *ssid, const char *password,
 // ---------------------------------------------------------------------------
 
 void web_server_poll(void) {
+    /*
+     * Polling an uninitialised cyw43 stack faults. web_server_init() is skipped
+     * whenever core1 fails before publishing its config, and core0 then called
+     * straight into here — so one SD failure on core1 killed core0 too, took
+     * USB down with it, and made a physical replug the only way back.
+     */
+    if (!web_server_started) {
+        return;
+    }
     cyw43_arch_poll();
 }
 
@@ -872,7 +886,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
     sd_image_stats_t st;
     sd_image_get_stats(&st);
 
-    char json[320];
+    char json[768];
     snprintf(json, sizeof(json),
              "{\"state\":\"running\","
              "\"image\":\"%s\","
@@ -1442,7 +1456,7 @@ static void handle_get_config(struct tcp_pcb *tpcb, http_conn_t *conn) {
     json_escape_into(esc_host, sizeof(esc_host), hostname);
     json_escape_into(esc_ssid, sizeof(esc_ssid), ssid);
 
-    char json[320];
+    char json[768];
     snprintf(json, sizeof(json),
              "{\"hostname\":\"%s\",\"ssid\":\"%s\","
              "\"fw_boot\":\"current.bin\"}",
