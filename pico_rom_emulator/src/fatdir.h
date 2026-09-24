@@ -32,6 +32,10 @@ typedef struct {
     char     shortname[13];          /* 8.3, which is what rosco will see */
     uint32_t size;
     bool     is_dir;
+    uint8_t  attr;    /* raw attribute byte: RO 0x01, HIDDEN 0x02, SYSTEM 0x04,
+                       * VOL 0x08, DIR 0x10, ARCHIVE 0x20. Exposed because a
+                       * host may skip entries with HIDDEN or SYSTEM set, which
+                       * looks exactly like a missing file. */
 } fatdir_entry_t;
 
 typedef enum {

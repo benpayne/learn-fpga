@@ -273,6 +273,7 @@ int fatdir_list_root(fatdir_read_fn read, void *ctx,
                 } else {
                     memcpy(e->name, e->shortname, sizeof(e->shortname));
                 }
+                e->attr   = attr;
                 e->is_dir = (attr & ATTR_DIRECTORY) != 0;
                 e->size   = e->is_dir ? 0u : rd32(ent, DIR_FILESIZE);
             }

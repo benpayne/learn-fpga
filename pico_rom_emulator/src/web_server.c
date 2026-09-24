@@ -790,11 +790,12 @@ static void handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
         }
         len += snprintf(json + len, sizeof(json) - len,
                         "%s{\"name\":\"%s\",\"short\":\"%s\","
-                        "\"size\":%lu,\"dir\":%s}",
+                        "\"size\":%lu,\"dir\":%s,\"attr\":%u}",
                         i ? "," : "",
                         entries[i].name, entries[i].shortname,
                         (unsigned long)entries[i].size,
-                        entries[i].is_dir ? "true" : "false");
+                        entries[i].is_dir ? "true" : "false",
+                        (unsigned)entries[i].attr);
     }
 
     snprintf(json + len, sizeof(json) - len, "]}");
@@ -877,7 +878,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
      * status JSON, and the only way to see which indices actually arrive. */
     uint16_t hv[64];
     rosco_sd_get_cmd_hist(hv, 64);
-    char hist[320];
+    static char hist[320];
     int hp = 0;
     for (int i = 0; i < 64 && hp < (int)sizeof(hist) - 16; i++) {
         if (hv[i]) {
@@ -889,18 +890,20 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
 
     /* Raw bytes of frames we declined to answer — the only way to tell a real
      * command from data that happened to frame. */
-    char ulog[256];
+    static char ulog[256];
     rosco_sd_get_unknown_log(ulog, sizeof(ulog));
 
-    char tlog[128];
+    static char tlog[128];
     rosco_sd_get_txn_log(tlog, sizeof(tlog));
 
-    char llog[256];
+    static char llog[256];
     rosco_sd_get_lba_log(llog, sizeof(llog));
     sd_image_stats_t st;
     sd_image_get_stats(&st);
 
-    char json[768];
+    static char json[1536];   /* static: ~1.7KB of buffers here, inside an lwIP
+                               * callback on core0's stack, and the JSON with
+                               * hist+frames+txns+lbas no longer fits 768. */
     snprintf(json, sizeof(json),
              "{\"state\":\"running\","
              "\"image\":\"%s\","
