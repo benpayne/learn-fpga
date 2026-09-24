@@ -348,8 +348,19 @@ int main(void) {
 
     /* ---- 6. unknown commands ---- */
     printf("\nunknown commands\n");
-    check(raw_sd_command(1, 0) == R1_ILLEGAL_COMMAND,
-          "an unsupported command reports illegal-command");
+    /*
+     * An unimplemented command gets NO response at all, so the host polls
+     * 0xFF until it gives up and raw_sd_command returns 0xFF.
+     *
+     * This deliberately differs from a real card, which would answer with an
+     * illegal-command R1. Command framing here is a heuristic — any byte
+     * matching 01xxxxxx opens a frame — so noise on MOSI manufactures
+     * commands, and answering them injects a junk byte into the middle of data
+     * the host is reading. On rosco hardware 96 of 140 parsed commands were
+     * spurious for exactly this reason. Silence makes them harmless.
+     */
+    check(raw_sd_command(1, 0) == 0xFF,
+          "an unsupported command is ignored rather than answered");
     deassert_cs();
     check(bbsd_read_block(3, buf) &&
           memcmp(buf, image + 3 * 512u, 512u) == 0,
@@ -381,6 +392,28 @@ int main(void) {
     }
 
     /* ---- 9. advertised capacity must never exceed what we can serve ---- */
+    /* ---- 8b. the end-bit rule ---- */
+    printf("\nframe validation\n");
+    {
+        sd_emu_t t;
+        sd_emu_init(&t, image_read_block, NULL, IMAGE_BLOCKS);
+        sd_emu_cs_assert(&t);
+
+        /* A well-formed CMD0 but with an even final byte: every real SD frame
+         * ends with CRC7 << 1 | 1, so this cannot be a genuine command. */
+        uint8_t bad[6] = {0x40, 0, 0, 0, 0, 0x94};
+        for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, bad[k]);
+        bool rejected = (t.stat_bad_endbit == 1) && (t.stat_commands == 0);
+
+        /* The same frame with the end bit set must be accepted. */
+        uint8_t good[6] = {0x40, 0, 0, 0, 0, 0x95};
+        for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, good[k]);
+        bool accepted = (t.stat_commands == 1);
+
+        check(rejected, "a frame without the end bit is rejected");
+        check(accepted, "the same frame with the end bit is accepted");
+    }
+
     printf("\ncapacity reporting\n");
     {
         /* A CSD v2 expresses capacity only in 512KB units. The emulator must

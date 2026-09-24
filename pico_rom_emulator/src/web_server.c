@@ -20,6 +20,9 @@ extern void     rosco_sd_get_wire_stats(uint32_t *transactions, uint32_t *rx,
                                         uint32_t *tx, uint32_t *commands,
                                         uint32_t *blocks, uint32_t *unknown,
                                         uint8_t *last_cmd);
+extern void     rosco_sd_get_wire_stats2(uint32_t *bad_endbit,
+                                         uint32_t *read_errors);
+extern void     rosco_sd_get_cmd_hist(uint16_t *dst, int n);
 #include "serial_bridge.h"
 
 #include <stdio.h>
@@ -850,6 +853,22 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
     uint8_t  w_last;
     rosco_sd_get_wire_stats(&w_cs, &w_rx, &w_tx, &w_cmds, &w_blocks,
                             &w_unknown, &w_last);
+    uint32_t w_badend, w_rderr;
+    rosco_sd_get_wire_stats2(&w_badend, &w_rderr);
+
+    /* Command histogram as "CMD0:20 CMD8:1 ..." — compact enough to sit in the
+     * status JSON, and the only way to see which indices actually arrive. */
+    uint16_t hv[64];
+    rosco_sd_get_cmd_hist(hv, 64);
+    char hist[320];
+    int hp = 0;
+    for (int i = 0; i < 64 && hp < (int)sizeof(hist) - 16; i++) {
+        if (hv[i]) {
+            hp += snprintf(hist + hp, sizeof(hist) - hp, "%sCMD%d:%u",
+                           hp ? " " : "", i, hv[i]);
+        }
+    }
+    hist[hp] = '\0';
     sd_image_stats_t st;
     sd_image_get_stats(&st);
 
@@ -866,7 +885,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"sd_present\":%s,"
              "\"emulator_running\":%s,"
              "\"wire\":{\"cs\":%lu,\"rx\":%lu,\"tx\":%lu,\"cmds\":%lu,"
-             "\"blocks\":%lu,\"unknown\":%lu,\"last_cmd\":%u}}",
+             "\"blocks\":%lu,\"unknown\":%lu,\"badend\":%lu,"
+             "\"rderr\":%lu,\"last_cmd\":%u,\"hist\":\"%s\"}}",
              SD_IMAGE_PATH,
              (unsigned long)blocks,
              (unsigned long)(blocks / 2u),
@@ -878,7 +898,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              rosco_sd_is_running() ? "true" : "false",
              (unsigned long)w_cs, (unsigned long)w_rx, (unsigned long)w_tx,
              (unsigned long)w_cmds, (unsigned long)w_blocks,
-             (unsigned long)w_unknown, (unsigned)w_last);
+             (unsigned long)w_unknown, (unsigned long)w_badend,
+             (unsigned long)w_rderr, (unsigned)w_last, hist);
 
     send_json(tpcb, conn, "200 OK", json);
 }

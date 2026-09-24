@@ -56,7 +56,12 @@ typedef struct {
     uint32_t stat_blocks_read;
     uint32_t stat_read_errors;
     uint32_t stat_unknown_cmds;
+    uint32_t stat_bad_endbit;      /* frames rejected: end bit not set */
     uint8_t  stat_last_cmd;
+
+    /* Per-index command histogram. With a heuristic framing rule, knowing
+     * WHICH indices arrive is the difference between diagnosing and guessing. */
+    uint16_t stat_cmd_count[64];
 } sd_emu_t;
 
 /* Set up the emulator over an image of num_blocks 512-byte blocks. */

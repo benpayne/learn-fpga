@@ -183,6 +183,9 @@ static void execute_command(sd_emu_t *e) {
 
     e->stat_commands++;
     e->stat_last_cmd = is_acmd ? (uint8_t)(cmd | 0x80) : cmd;
+    if (e->stat_cmd_count[cmd] < 0xFFFF) {
+        e->stat_cmd_count[cmd]++;
+    }
 
     if (is_acmd) {
         switch (cmd) {
@@ -193,8 +196,9 @@ static void execute_command(sd_emu_t *e) {
             respond_r1(e, SD_R1_READY);
             return;
         default:
+            /* Silence, not a response — see the note on the plain-command
+             * default below. */
             e->stat_unknown_cmds++;
-            respond_r1(e, SD_R1_ILLEGAL_COMMAND);
             return;
         }
     }
@@ -252,8 +256,23 @@ static void execute_command(sd_emu_t *e) {
         break;
 
     default:
+        /*
+         * Deliberately queue NOTHING for a command we do not implement.
+         *
+         * A real card answers with an illegal-command R1, but a real card also
+         * only ever sees real commands. Our framing is a heuristic — any byte
+         * matching 01xxxxxx starts a frame — so line noise on MOSI produces
+         * spurious commands, and answering them injects a junk byte into the
+         * middle of data the host is reading. Measured on rosco hardware: 96 of
+         * 140 parsed commands were spurious, and the reads they corrupted were
+         * why no block ever completed.
+         *
+         * Staying silent makes a spurious frame harmless: MISO keeps reading
+         * 0xFF, which is what the host polls through anyway. rosco never sends
+         * a command outside the set handled above, so nothing legitimate is
+         * lost.
+         */
         e->stat_unknown_cmds++;
-        respond_r1(e, SD_R1_ILLEGAL_COMMAND);
         break;
     }
 }
@@ -307,6 +326,19 @@ void sd_emu_rx_byte(sd_emu_t *e, uint8_t b) {
 
     if (e->cmd_len == 6) {
         e->cmd_len = 0;
+
+        /*
+         * Every SD command frame ends with the end bit set: the final byte is
+         * CRC7 << 1 | 1. rosco sends 0x95 for CMD0, 0x87 for CMD8 and 0xFF
+         * otherwise, all odd. Rejecting even final bytes throws out roughly
+         * half of all noise-generated frames for the cost of one test, and
+         * cannot reject a well-formed command.
+         */
+        if ((e->cmd[5] & 0x01) == 0) {
+            e->stat_bad_endbit++;
+            return;
+        }
+
         /* The CRC byte (cmd[5]) is not checked: rosco sends a correct CRC only
          * for CMD0 and CMD8 and 0xFF otherwise, then disables CRC entirely
          * with CMD59. There is nothing to validate against. */

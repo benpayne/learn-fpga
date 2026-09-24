@@ -84,6 +84,18 @@ uint32_t rosco_sd_image_blocks(void) {
  * from edges that never frame a command (bit alignment, clock polarity) from
  * commands that parse but whose reads fail (protocol or image).
  */
+void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors) {
+    if (bad_endbit)  *bad_endbit  = emu.stat_bad_endbit;
+    if (read_errors) *read_errors = emu.stat_read_errors;
+}
+
+/* Copies the per-index command histogram out for /status. */
+void rosco_sd_get_cmd_hist(uint16_t *dst, int n) {
+    for (int i = 0; i < n && i < 64; i++) {
+        dst[i] = emu.stat_cmd_count[i];
+    }
+}
+
 void rosco_sd_get_wire_stats(uint32_t *transactions, uint32_t *rx, uint32_t *tx,
                              uint32_t *commands, uint32_t *blocks,
                              uint32_t *unknown, uint8_t *last_cmd) {
@@ -181,14 +193,25 @@ static void core1_entry(void) {
             if (emu.stat_commands != last_reported_cmds) {
                 last_reported_cmds = emu.stat_commands;
                 printf("[WIRE] cs=%lu rx=%lu tx=%lu cmds=%lu blocks=%lu "
-                       "unknown=%lu last=0x%02X\n",
+                       "unknown=%lu badend=%lu rderr=%lu last=0x%02X\n",
                        (unsigned long)slave.stat_transactions,
                        (unsigned long)slave.stat_rx_bytes,
                        (unsigned long)slave.stat_tx_bytes,
                        (unsigned long)emu.stat_commands,
                        (unsigned long)emu.stat_blocks_read,
                        (unsigned long)emu.stat_unknown_cmds,
+                       (unsigned long)emu.stat_bad_endbit,
+                       (unsigned long)emu.stat_read_errors,
                        emu.stat_last_cmd);
+                /* Which indices actually arrived. Only the non-zero ones, so
+                 * this stays one short line. */
+                printf("[WIRE] cmds seen:");
+                for (int i = 0; i < 64; i++) {
+                    if (emu.stat_cmd_count[i]) {
+                        printf(" CMD%d=%u", i, emu.stat_cmd_count[i]);
+                    }
+                }
+                printf("\n");
             }
         }
     }
