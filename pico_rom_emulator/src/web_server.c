@@ -24,6 +24,7 @@ extern void     rosco_sd_get_wire_stats2(uint32_t *bad_endbit,
                                          uint32_t *read_errors);
 extern void     rosco_sd_get_cmd_hist(uint16_t *dst, int n);
 extern void     rosco_sd_get_unknown_log(char *dst, int cap);
+extern void     rosco_sd_get_txn_log(char *dst, int cap);
 #include "serial_bridge.h"
 
 #include <stdio.h>
@@ -889,6 +890,9 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
      * command from data that happened to frame. */
     char ulog[256];
     rosco_sd_get_unknown_log(ulog, sizeof(ulog));
+
+    char tlog[128];
+    rosco_sd_get_txn_log(tlog, sizeof(tlog));
     sd_image_stats_t st;
     sd_image_get_stats(&st);
 
@@ -907,7 +911,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"wire\":{\"cs\":%lu,\"rx\":%lu,\"tx\":%lu,\"cmds\":%lu,"
              "\"blocks\":%lu,\"unknown\":%lu,\"badend\":%lu,"
              "\"rderr\":%lu,\"last_cmd\":%u,\"hist\":\"%s\","
-             "\"unknown_frames\":\"%s\"}}",
+             "\"unknown_frames\":\"%s\","
+             "\"txns\":\"%s\"}}",
              SD_IMAGE_PATH,
              (unsigned long)blocks,
              (unsigned long)(blocks / 2u),
@@ -920,7 +925,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)w_cs, (unsigned long)w_rx, (unsigned long)w_tx,
              (unsigned long)w_cmds, (unsigned long)w_blocks,
              (unsigned long)w_unknown, (unsigned long)w_badend,
-             (unsigned long)w_rderr, (unsigned)w_last, hist, ulog);
+             (unsigned long)w_rderr, (unsigned)w_last, hist, ulog, tlog);
 
     send_json(tpcb, conn, "200 OK", json);
 }

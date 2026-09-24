@@ -47,6 +47,18 @@ typedef struct {
     bool      cs_active;        /* mirrors the last CS level we acted on */
     sd_emu_t *emu;
 
+    /*
+     * Per-CS-transaction accounting. A transaction of ~100 bytes carrying zero
+     * commands is what wait_for_card() looks like when it times out, which
+     * silently withholds the command that would have followed.
+     */
+#define SD_SLAVE_TXN_LOG 8
+    struct { uint16_t bytes; uint8_t cmds; } txn_log[SD_SLAVE_TXN_LOG];
+    uint8_t   txn_log_next;
+    uint8_t   txn_log_count;
+    uint32_t  txn_rx_start;
+    uint32_t  txn_cmds_start;
+
     /* diagnostics */
     uint32_t  stat_transactions;
     uint32_t  stat_rx_bytes;

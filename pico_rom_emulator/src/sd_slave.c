@@ -24,10 +24,34 @@
 #include "sd_slave.pio.h"
 
 static void bus_release(sd_slave_t *s) {
-    /* Stop the SM first: pio_sm_set_consecutive_pindirs() works by executing an
-     * instruction on the SM, which would otherwise collide with the program. */
+    /*
+     * MISO stays an OUTPUT, parked high, even with CS deasserted.
+     *
+     * It used to be released to high-Z here and only turned around in
+     * bus_acquire(), after the poll loop noticed CS fall and five register
+     * writes completed. Rosco asserts CS and starts clocking 2-5us later, and
+     * core1 can be late by more than that — the SD card's DMA completion IRQ
+     * runs on this core. Being late means the host's first sampled byte is not
+     * 0xFF.
+     *
+     * That is fatal rather than untidy, because raw_sd_command_force() gates
+     * every command except CMD0 (which passes force=true) behind
+     * wait_for_card(), needing one byte reading EXACTLY 0xFF out of 100 tries.
+     * Miss the turnaround and no command is ever clocked out: observed as
+     * initialisation completing through CMD59 and then no CMD17, ever.
+     *
+     * Holding the pin high means 0xFF is on the wire from the moment CS
+     * deasserts, through the CS-high gap, into the next assert — so a late
+     * state-machine restart costs at most some mid-transaction bytes rather
+     * than the whole command.
+     *
+     * Trade-off: a real card releases MISO when deselected, so this would
+     * contend with a second device on CS1 sharing the line. rosco defines
+     * SPI_CS1_B but nothing here uses it. Revisit if a CS1 device appears.
+     */
     pio_sm_set_enabled(s->pio, s->sm, false);
-    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, false);
+    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));   /* park high */
+    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, true);
     pio_sm_clear_fifos(s->pio, s->sm);
 }
 
@@ -38,14 +62,11 @@ static void bus_acquire(sd_slave_t *s) {
     pio_sm_clkdiv_restart(s->pio, s->sm);
     pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
 
-    /* Park MISO high *before* turning the pin around. The pin's output
-     * register still holds the last bit of the previous transaction, so
-     * enabling the driver first would put a stale level on the bus for the few
-     * hundred nanoseconds until the program's first OUT. No clock edge can
-     * arrive that soon, but a bus shared with the CS1 device is not the place
-     * to rely on that. */
+    /* MISO is already an output parked high (bus_release keeps it that way), so
+     * there is no turnaround on this path and nothing to race. Re-park it
+     * anyway: restart left the output register holding the last bit shifted
+     * out, and the host may clock before the program's first OUT. */
     pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
-    pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, true);
     pio_sm_set_enabled(s->pio, s->sm, true);
 }
 
@@ -78,7 +99,7 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     gpio_set_dir(s->pin_cs, GPIO_IN);
     gpio_pull_up(s->pin_cs);
 
-    /* Start idle: bus released, SM stopped until CS is asserted. */
+    /* Start with MISO driven high and the SM stopped until CS is asserted. */
     bus_release(s);
     return true;
 }
@@ -91,7 +112,21 @@ void sd_slave_poll(sd_slave_t *s) {
             bus_acquire(s);
             sd_emu_cs_assert(s->emu);
             s->stat_transactions++;
+            s->txn_rx_start   = s->stat_rx_bytes;
+            s->txn_cmds_start = s->emu->stat_commands;
         } else {
+            /* Record what this transaction consisted of before tearing it down.
+             * A transaction of ~100 bytes with zero commands is the signature
+             * of wait_for_card() timing out, which withholds the command
+             * entirely. */
+            uint32_t bytes = s->stat_rx_bytes - s->txn_rx_start;
+            uint32_t cmds  = s->emu->stat_commands - s->txn_cmds_start;
+            uint8_t slot = s->txn_log_next % SD_SLAVE_TXN_LOG;
+            s->txn_log[slot].bytes = (bytes > 0xFFFF) ? 0xFFFF : (uint16_t)bytes;
+            s->txn_log[slot].cmds  = (cmds  > 0xFF)   ? 0xFF   : (uint8_t)cmds;
+            s->txn_log_next = (uint8_t)((s->txn_log_next + 1) % SD_SLAVE_TXN_LOG);
+            if (s->txn_log_count < SD_SLAVE_TXN_LOG) s->txn_log_count++;
+
             bus_release(s);
             sd_emu_cs_deassert(s->emu);
         }
