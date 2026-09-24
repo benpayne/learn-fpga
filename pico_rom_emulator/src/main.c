@@ -132,8 +132,21 @@ void rosco_sd_get_wire_stats(uint32_t *transactions, uint32_t *rx, uint32_t *tx,
 /* ---------------------------------------------------------------- core 1 */
 
 static void core1_entry(void) {
-    /* Let core0 bring USB serial up first, or these messages vanish. */
-    sleep_ms(2000);
+    /*
+     * Short delay only.
+     *
+     * This was 2000ms, to let USB CDC enumerate so the boot messages below are
+     * not lost. But it delayed serving by two seconds on top of SD init, and
+     * rosco probes its card within about 1s of power-on — so on any
+     * simultaneous power-up the Pico could not possibly be ready in time, and
+     * rosco would see a dead card no matter what.
+     *
+     * Serving promptly matters more than a complete log: the log can be
+     * recaptured by rebooting the Pico alone, whereas losing the race means the
+     * host gives up before the card exists. Early lines may now be missing from
+     * a USB capture.
+     */
+    sleep_ms(250);
     printf("[CORE1] SD card emulator starting\n");
 
     /*
