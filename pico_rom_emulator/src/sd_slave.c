@@ -87,6 +87,35 @@ static void bus_acquire(sd_slave_t *s) {
      * out, and the host may clock before the program's first OUT. */
     pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
     miso_drive(s, true);
+
+    /*
+     * Do not enable the state machine while SCK is high.
+     *
+     * The program's per-bit wait is `wait 1 pin 1` — a LEVEL wait, not an edge
+     * wait. Starting with SCK already high satisfies it immediately and samples
+     * a phantom bit, putting every byte boundary one bit early for the rest of
+     * the transaction. The host then sends 40 00 00 00 00 95 and we frame
+     * 4A FF FF FF FF FF: 0x4A is the trailing 0 of an argument byte followed by
+     * the top seven bits of the 0x95 CRC. It decodes as a valid-looking CMD10,
+     * our reply is shifted by a bit too, so the host never reads the 0x01 it
+     * needs and initialisation fails 100 attempts running.
+     *
+     * The window exists because CS is polled and this core also services the
+     * SD card's DMA completion interrupt, so the restart can land mid-clock.
+     * Waiting for SCK low costs at most one half clock period and guarantees
+     * the first `wait 1` catches a real rising edge.
+     *
+     * Bounded: if SCK is stuck high there is nothing to synchronise to, and
+     * spinning forever here would take the emulator down.
+     */
+    uint32_t guard = 0;
+    while (gpio_get(s->pin_sck) && ++guard < 100000u) {
+        tight_loop_contents();
+    }
+    if (guard >= 100000u) {
+        s->stat_sck_stuck_high++;
+    }
+
     pio_sm_set_enabled(s->pio, s->sm, true);
 }
 

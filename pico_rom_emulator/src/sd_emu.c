@@ -225,8 +225,10 @@ static void serve_block(sd_emu_t *e, uint32_t block) {
     e->stat_blocks_read++;
 }
 
-/* Keep the raw bytes of a frame we are not going to answer. */
-static void log_unknown(sd_emu_t *e) {
+static void log_frame(sd_emu_t *e);
+
+/* Keep the raw bytes of a frame, answered or not. */
+static void log_frame(sd_emu_t *e) {
     uint8_t slot = e->unknown_log_next % SD_EMU_UNKNOWN_LOG;
     for (int i = 0; i < 6; i++) {
         e->unknown_log[slot][i] = e->cmd[i];
@@ -263,7 +265,6 @@ static void execute_command(sd_emu_t *e) {
             /* Silence, not a response — see the note on the plain-command
              * default below. */
             e->stat_unknown_cmds++;
-            log_unknown(e);
             return;
         }
     }
@@ -355,7 +356,6 @@ static void execute_command(sd_emu_t *e) {
          * lost.
          */
         e->stat_unknown_cmds++;
-        log_unknown(e);
         break;
     }
 }
@@ -424,6 +424,17 @@ void sd_emu_rx_byte(sd_emu_t *e, uint8_t b) {
 
     if (e->cmd_len == 6) {
         e->cmd_len = 0;
+
+        /*
+         * Record every frame's raw bytes, not just unimplemented ones.
+         *
+         * Implementing CMD10 — which turned out to be a phantom — had the side
+         * effect of hiding the very evidence needed here: frames decoding as
+         * CMD10 stopped being "unknown" and so stopped being logged. When every
+         * command on the wire decoded as CMD10 and rosco was demonstrably
+         * sending CMD0, there was nothing left to inspect.
+         */
+        log_frame(e);
 
         /*
          * Every SD command frame ends with the end bit set: the final byte is

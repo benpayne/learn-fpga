@@ -84,6 +84,7 @@ typedef struct {
     uint32_t  stat_transactions;
     uint32_t  stat_rx_bytes;
     uint32_t  stat_tx_bytes;
+    uint32_t  stat_sck_stuck_high;  /* gave up waiting for SCK low on CS assert */
 } sd_slave_t;
 
 /*
