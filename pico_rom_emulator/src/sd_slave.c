@@ -38,6 +38,27 @@ static void miso_drive(sd_slave_t *s, bool drive) {
     s->miso_driven = drive;
 }
 
+/*
+ * Chip select is handled by a GPIO interrupt, not by polling.
+ *
+ * Polling meant the state machine could be restarted several bit-times after CS
+ * fell. The SCK-low guard stops us starting mid-BIT, but not mid-BYTE: begin at
+ * bit 3 of the host's first byte and every boundary is three bits out for the
+ * rest of the transaction. The host then frames nothing we recognise, and our
+ * replies are shifted too, so it cannot read them either.
+ *
+ * That is why the firmware loader worked and a user program did not: the loader
+ * clocks in a tight loop with predictable gaps, while a program has interrupts
+ * and other work, so the CPU was late more often. Measured as 20 misframes in
+ * 327 commands, each one a failed read, and the host has no retry.
+ *
+ * Interrupt latency is about a microsecond, comfortably inside the host's
+ * inter-bit gap, so the restart now lands before the first clock rather than
+ * somewhere in the middle of the first byte.
+ */
+static sd_slave_t *irq_slave = NULL;
+static void cs_irq(uint gpio, uint32_t events);
+
 static void bus_release(sd_slave_t *s) {
     /*
      * MISO stays an OUTPUT, parked high, even with CS deasserted.
@@ -174,38 +195,66 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
 
     /* Start with MISO driven high and the SM stopped until CS is asserted. */
     bus_release(s);
+
+    /* CS by interrupt, so the state machine restarts within a microsecond of the
+     * edge rather than whenever the loop next runs. Registered from whichever
+     * core calls this — core1 — because GPIO interrupt enables are per-core. */
+    irq_slave = s;
+    gpio_set_irq_enabled_with_callback(s->pin_cs,
+                                       GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE,
+                                       true, &cs_irq);
+
     return true;
 }
 
-void sd_slave_poll(sd_slave_t *s) {
-    bool cs_low = !gpio_get(s->pin_cs);   /* CS is active low */
-
-    if (cs_low != s->cs_active) {
-        if (cs_low) {
-            bus_acquire(s);
-            sd_emu_cs_assert(s->emu);
-            s->stat_transactions++;
-            s->tx_log_count   = 0;
-            s->txn_rx_start   = s->stat_rx_bytes;
-            s->txn_cmds_start = s->emu->stat_commands;
-        } else {
-            /* Record what this transaction consisted of before tearing it down.
-             * A transaction of ~100 bytes with zero commands is the signature
-             * of wait_for_card() timing out, which withholds the command
-             * entirely. */
-            uint32_t bytes = s->stat_rx_bytes - s->txn_rx_start;
-            uint32_t cmds  = s->emu->stat_commands - s->txn_cmds_start;
-            uint8_t slot = s->txn_log_next % SD_SLAVE_TXN_LOG;
-            s->txn_log[slot].bytes = (bytes > 0xFFFF) ? 0xFFFF : (uint16_t)bytes;
-            s->txn_log[slot].cmds  = (cmds  > 0xFF)   ? 0xFF   : (uint8_t)cmds;
-            s->txn_log_next = (uint8_t)((s->txn_log_next + 1) % SD_SLAVE_TXN_LOG);
-            if (s->txn_log_count < SD_SLAVE_TXN_LOG) s->txn_log_count++;
-
-            bus_release(s);
-            sd_emu_cs_deassert(s->emu);
-        }
-        s->cs_active = cs_low;
+/* Runs in interrupt context. Keep it short: PIO register writes and the bounded
+ * SCK-low spin only, no printf, no card access. */
+/* Runs in interrupt context. Kept short: PIO register writes and the bounded
+ * SCK-low spin only — no printf, no card access. */
+static void cs_transition(sd_slave_t *s, bool cs_low) {
+    if (cs_low == s->cs_active) {
+        return;
     }
+
+    if (cs_low) {
+        bus_acquire(s);
+        sd_emu_cs_assert(s->emu);
+        s->stat_transactions++;
+        s->tx_log_count   = 0;
+        s->txn_rx_start   = s->stat_rx_bytes;
+        s->txn_cmds_start = s->emu->stat_commands;
+    } else {
+        /* Record what this transaction consisted of before tearing it down. */
+        uint32_t bytes = s->stat_rx_bytes - s->txn_rx_start;
+        uint32_t cmds  = s->emu->stat_commands - s->txn_cmds_start;
+        uint8_t slot = s->txn_log_next % SD_SLAVE_TXN_LOG;
+        s->txn_log[slot].bytes = (bytes > 0xFFFF) ? 0xFFFF : (uint16_t)bytes;
+        s->txn_log[slot].cmds  = (cmds  > 0xFF)   ? 0xFF   : (uint8_t)cmds;
+        s->txn_log_next = (uint8_t)((s->txn_log_next + 1) % SD_SLAVE_TXN_LOG);
+        if (s->txn_log_count < SD_SLAVE_TXN_LOG) s->txn_log_count++;
+
+        bus_release(s);
+        sd_emu_cs_deassert(s->emu);
+    }
+
+    s->cs_active        = cs_low;
+    s->host_absent      = false;      /* an edge is proof of life either way */
+    s->last_activity_ms = to_ms_since_boot(get_absolute_time());
+}
+
+static void cs_irq(uint gpio, uint32_t events) {
+    (void)events;
+    sd_slave_t *s = irq_slave;
+    if (s && gpio == s->pin_cs) {
+        cs_transition(s, !gpio_get(s->pin_cs));
+    }
+}
+
+void sd_slave_poll(sd_slave_t *s) {
+    /* CS edges arrive by interrupt; this re-checks the level because an edge can
+     * be missed while the handler is masked, and the two would then disagree
+     * until the next one. */
+    cs_transition(s, !gpio_get(s->pin_cs));
 
     if (!s->cs_active) {
         return;   /* SM is stopped; nothing can be in flight */
@@ -219,19 +268,17 @@ void sd_slave_poll(sd_slave_t *s) {
         if ((now - s->last_activity_ms) > HOST_IDLE_MS) {
             s->host_absent = true;
             miso_drive(s, false);
-            printf("[WIRE] CS low but no clocks for %dms — host looks absent, "
-                   "releasing MISO\n", HOST_IDLE_MS);
         }
     }
 
-    /* Drain everything the wire has delivered. With in_shiftdir = left and an
-     * autopush threshold of 8, the byte lands in the low 8 bits. */
+    /* Drain everything the wire has delivered. The program pushes with
+     * PUSH NOBLOCK, so a byte is dropped rather than stalling the state machine
+     * if we are late here. */
     while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
         uint8_t b = (uint8_t)(pio_sm_get(s->pio, s->sm) & 0xFFu);
         s->stat_rx_bytes++;
         s->last_activity_ms = to_ms_since_boot(get_absolute_time());
         if (s->host_absent) {
-            /* Clocks are arriving after all: take the bus back. */
             s->host_absent = false;
             miso_drive(s, true);
         }
@@ -239,11 +286,10 @@ void sd_slave_poll(sd_slave_t *s) {
     }
 
     /*
-     * Hand the whole queued response to DMA in one go.
-     *
-     * Only while a previous transfer has finished, so a response is never
-     * spliced into one already in flight. Each byte becomes a word because the
-     * program shifts MISO out of the OSR's most significant byte.
+     * Hand the whole queued response to DMA in one go, only once any previous
+     * transfer has finished so a response is never spliced into one in flight.
+     * Each byte becomes a word because the program shifts MISO out of the OSR's
+     * most significant byte.
      */
     if (sd_emu_tx_pending(s->emu) &&
         (s->dma_chan < 0 || !dma_channel_is_busy((uint)s->dma_chan))) {
@@ -262,15 +308,11 @@ void sd_slave_poll(sd_slave_t *s) {
             channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
             channel_config_set_read_increment(&c, true);
             channel_config_set_write_increment(&c, false);
-            /* Paced by the state machine's TX FIFO, so the data goes out at the
-             * host's clock rate and never overruns. */
             channel_config_set_dreq(&c, pio_get_dreq(s->pio, s->sm, true));
             dma_channel_configure((uint)s->dma_chan, &c,
                                   &s->pio->txf[s->sm], s->dma_buf, n, true);
             s->stat_dma_sends++;
         } else {
-            /* No channel: fall back to feeding the FIFO, which is what used to
-             * happen always and is vulnerable to a stall. */
             for (uint32_t i = 0; i < n; i++) {
                 while (pio_sm_is_tx_fifo_full(s->pio, s->sm)) {
                     tight_loop_contents();
@@ -282,8 +324,7 @@ void sd_slave_poll(sd_slave_t *s) {
     }
 }
 
-/* Deferred work runs here, after the FIFO has been fed, so a command's R1 is
- * already queued for transmission before a backing-store read blocks us. */
+
 void sd_slave_service(sd_slave_t *s) {
     if (s->cs_active && !s->host_absent) {
         sd_emu_service(s->emu);
