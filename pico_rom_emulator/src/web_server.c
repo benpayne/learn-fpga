@@ -30,6 +30,12 @@ extern void     rosco_sd_get_lba_log(char *dst, int cap);
 extern void     rosco_sd_get_tx_log(char *dst, int cap);
 extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
                                    bool *contended);
+extern bool     rosco_sd_probe_miso(bool *pu, bool *pd);
+extern bool     rosco_sd_measure_rise(uint32_t *m, uint32_t *r);
+extern uint32_t rosco_wd_reboots(void);
+extern uint32_t rosco_wd_last_core(void);
+extern void     rosco_sd_get_bus_state(bool *cs_active, bool *host_absent,
+                                       bool *miso_driven);
 extern void     rosco_sd_reset_host(uint32_t hold_ms);
 #include "serial_bridge.h"
 
@@ -577,14 +583,39 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
         } else if (strcmp(conn->path, "/pins") == 0) {
             bool cs=0, sck=0, mosi=0, miso=0, cont=0;
             bool tested = rosco_sd_read_pins(&cs, &sck, &mosi, &miso, &cont);
-            char j[320];
+            bool pu = 0, pd = 0;
+            bool probed = rosco_sd_probe_miso(&pu, &pd);
+            const char *verdict =
+                !probed        ? "not probed (bus active)" :
+                (!pu)          ? "FAULT: downstream pulls LOW against a 50k pull-up" :
+                (pd)           ? "FAULT: something downstream DRIVES high" :
+                                 "high-impedance downstream: a normal host input, "
+                                 "OR an open circuit - this cannot tell them apart";
+            uint32_t mt = 0, rt = 0;
+            bool measured = rosco_sd_measure_rise(&mt, &rt);
+            /* A wire plus a host input carries far more capacitance than a bare
+             * pad, so it charges much more slowly through the same 50k. */
+            const char *wire = !measured ? "not measured (bus active)"
+                             : (rt < 50)               ? "measurement has no resolution; ignore"
+                             : (mt > rt * 2)           ? "wire present: MISO charges much slower than an unconnected pin"
+                             : (mt < (rt * 3) / 2)     ? "SUSPECT OPEN: MISO charges like an unconnected pin"
+                             : "inconclusive";
+            bool bs_cs = 0, bs_abs = 0, bs_drv = 0;
+            rosco_sd_get_bus_state(&bs_cs, &bs_abs, &bs_drv);
+            char j[768];
             snprintf(j, sizeof(j),
                      "{\"cs\":%d,\"sck\":%d,\"mosi\":%d,\"miso\":%d,"
                      "\"miso_contended\":%s,\"tested\":%s,"
-                     "\"note\":\"miso_contended means we drove MISO high and "
-                     "read it low: something else is driving that line\"}",
+                     "\"miso_pullup_reads\":%d,\"miso_pulldown_reads\":%d,"
+                     "\"probed\":%s,\"miso_verdict\":\"%s\","
+                     "\"miso_rise_ticks\":%lu,\"unconnected_ref_ticks\":%lu,"
+                     "\"wire_verdict\":\"%s\","
+                     "\"cs_active\":%d,\"host_absent\":%d,\"miso_driven\":%d}",
                      cs, sck, mosi, miso,
-                     cont ? "true" : "false", tested ? "true" : "false");
+                     cont ? "true" : "false", tested ? "true" : "false",
+                     pu, pd, probed ? "true" : "false", verdict,
+                     (unsigned long)mt, (unsigned long)rt, wire,
+                     bs_cs, bs_abs, bs_drv);
             send_json(tpcb, conn, "200 OK", j);
         } else if (strcmp(conn->path, "/status") == 0) {
             handle_get_status(tpcb, conn);
@@ -712,6 +743,7 @@ static const char INDEX_HTML[] =
     "card('Emulator',j.emulator_running?'running':'stopped')+"
     "card('SD card',j.sd_present?'mounted':'absent')+"
     "card('Uptime',j.uptime_s+' s');"
+    "if(j.wd_reboots)card('Watchdog resets',j.wd_reboots+' (core '+j.wd_stalled_core+')');"
     "}).catch(()=>{})}"
     "function files(){fetch('/image/files').then(r=>r.json()).then(j=>{"
     "var m=document.getElementById('imgmeta');"
@@ -942,6 +974,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"blocks_served\":%lu,"
              "\"swap_pending\":%s,"
              "\"uptime_s\":%lu,"
+             "\"wd_reboots\":%lu,\"wd_stalled_core\":%lu,"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
              "\"emulator_running\":%s,"
@@ -956,6 +989,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)st.blocks_served,
              sd_image_swap_pending() ? "true" : "false",
              (unsigned long)uptime_s,
+             (unsigned long)rosco_wd_reboots(),
+             (unsigned long)rosco_wd_last_core(),
              rssi,
              sd_is_present() ? "true" : "false",
              rosco_sd_is_running() ? "true" : "false",

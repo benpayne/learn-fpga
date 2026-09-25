@@ -20,6 +20,8 @@
 
 #include "sd_slave.h"
 
+#include <stdio.h>
+
 #include "pico/stdlib.h"     /* get_absolute_time / to_ms_since_boot */
 #include "hardware/gpio.h"
 #include "hardware/dma.h"
@@ -222,6 +224,13 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
 
     /* MISO driven high, and the state machine left RUNNING: it parks itself on
      * `jmp pin` until CS is asserted. */
+    /* Strongest drive on MISO. It is the only line we source, it passes through
+     * a series resistor, and the far end is a host input at the end of a
+     * breadboard wire. The default 4mA leaves little margin if anything
+     * downstream loads it. */
+    gpio_set_drive_strength(s->pin_miso, GPIO_DRIVE_STRENGTH_12MA);
+    gpio_set_slew_rate(s->pin_miso, GPIO_SLEW_RATE_FAST);
+
     miso_drive(s, true);
     pio_sm_set_enabled(s->pio, s->sm, true);
 
@@ -288,13 +297,12 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
 }
 
 void sd_slave_poll(sd_slave_t *s) {
-    /* CS edges arrive by interrupt; this re-checks the level because an edge can
-     * be missed while the handler is masked, and the two would then disagree
-     * until the next one. */
+    /* The state machine synchronises itself on CS via jmp pin; this only keeps
+     * bookkeeping in step, which no longer has to be timely. */
     cs_transition(s, !gpio_get(s->pin_cs));
 
     if (!s->cs_active) {
-        return;   /* SM is stopped; nothing can be in flight */
+        return;   /* bus idle; the program is parked on jmp pin */
     }
 
     /* CS is low. Believe it only while clocks are arriving — see host_absent in
@@ -368,11 +376,14 @@ bool sd_slave_read_pins(sd_slave_t *s, bool *cs, bool *sck, bool *mosi,
     if (sck)  *sck  = gpio_get(s->pin_sck);
     if (mosi) *mosi = gpio_get(s->pin_mosi);
     if (miso) *miso = gpio_get(s->pin_miso);
-    if (miso_contended) *miso_contended = false;
+    if (!miso_contended) {
+        return true;    /* levels only, and those are just pad reads */
+    }
+    *miso_contended = false;
 
     /* The contention test injects an instruction, so only with the bus idle —
      * the program is then parked on `jmp pin` and nothing is in flight. */
-    if (s->cs_active || !s->miso_driven) {
+    if ((s->cs_active && !s->host_absent) || !s->miso_driven) {
         return false;
     }
 
@@ -384,6 +395,107 @@ bool sd_slave_read_pins(sd_slave_t *s, bool *cs, bool *sck, bool *mosi,
 
     if (miso) *miso = readback_high;
     if (miso_contended) *miso_contended = !readback_high;
+    return true;
+}
+
+bool sd_slave_probe_miso(sd_slave_t *s, bool *pullup_reads, bool *pulldown_reads) {
+    /*
+     * Safe when chip select is released, and ALSO when it reads asserted but no
+     * clocks are arriving — which is what an unpowered host looks like through
+     * resistor dividers, since they pull every host-driven line to ground. That
+     * case is exactly when these diagnostics are wanted, so refusing it made them
+     * useless at the only moment they mattered.
+     */
+    if (s->cs_active && !s->host_absent) {
+        return false;      /* a live transaction: do not disturb it */
+    }
+
+    /* Hand the pad back to the CPU so the pulls apply, then restore it to PIO. */
+    miso_drive(s, false);
+    gpio_set_function(s->pin_miso, GPIO_FUNC_SIO);
+    gpio_set_dir(s->pin_miso, GPIO_IN);
+
+    gpio_pull_up(s->pin_miso);
+    busy_wait_us(200);                 /* 50k into stray capacitance is slow */
+    bool pu = gpio_get(s->pin_miso);
+
+    gpio_set_pulls(s->pin_miso, false, true);   /* pull-down only */
+    busy_wait_us(200);
+    bool pd = gpio_get(s->pin_miso);
+
+    gpio_disable_pulls(s->pin_miso);
+    gpio_set_function(s->pin_miso, GPIO_FUNC_PIO0);
+    miso_drive(s, true);
+    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+
+    if (pullup_reads)   *pullup_reads   = pu;
+    if (pulldown_reads) *pulldown_reads = pd;
+    return true;
+}
+
+/*
+ * Discharge a pin, release it to the pull-up, and count loops until it reads
+ * high. Bounded so an externally-held-low pin cannot hang us.
+ *
+ * A single trial has no useful resolution: a bare pad is a couple of picofarads,
+ * so it crosses the threshold in two or three iterations and an unconnected pin
+ * and a lightly loaded one both read "1". RISE_TRIALS accumulates many trials so
+ * the difference between them becomes a ratio worth comparing.
+ */
+#define RISE_TRIALS 256
+
+static uint32_t rise_ticks_once(uint pin) {
+    gpio_set_function(pin, GPIO_FUNC_SIO);
+    gpio_disable_pulls(pin);
+    gpio_set_dir(pin, GPIO_OUT);
+    gpio_put(pin, 0);
+    busy_wait_us(5);                  /* discharged; 256 trials follow */
+
+    gpio_set_dir(pin, GPIO_IN);
+    gpio_pull_up(pin);
+
+    uint32_t t = 0;
+    while (!gpio_get(pin) && t < 20000u) {
+        t++;
+    }
+    gpio_disable_pulls(pin);
+    return t;
+}
+
+static uint32_t rise_ticks(uint pin) {
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < RISE_TRIALS; i++) {
+        total += rise_ticks_once(pin);
+    }
+    return total;
+}
+
+bool sd_slave_measure_rise(sd_slave_t *s, uint32_t *miso_ticks,
+                           uint32_t *ref_ticks) {
+    /*
+     * Safe when chip select is released, and ALSO when it reads asserted but no
+     * clocks are arriving — which is what an unpowered host looks like through
+     * resistor dividers, since they pull every host-driven line to ground. That
+     * case is exactly when these diagnostics are wanted, so refusing it made them
+     * useless at the only moment they mattered.
+     */
+    if (s->cs_active && !s->host_absent) {
+        return false;      /* a live transaction: do not disturb it */
+    }
+
+    /* The reference pin is never used for anything, so measuring it is free. */
+    uint32_t ref = rise_ticks(SD_SLAVE_REF_PIN);
+
+    miso_drive(s, false);
+    uint32_t m = rise_ticks(s->pin_miso);
+
+    /* Hand MISO back to the state machine, driven high as before. */
+    gpio_set_function(s->pin_miso, GPIO_FUNC_PIO0);
+    miso_drive(s, true);
+    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+
+    if (miso_ticks) *miso_ticks = m;
+    if (ref_ticks)  *ref_ticks  = ref;
     return true;
 }
 

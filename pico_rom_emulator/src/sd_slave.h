@@ -155,6 +155,49 @@ bool sd_slave_bus_busy(const sd_slave_t *s);
 bool sd_slave_read_pins(sd_slave_t *s, bool *cs, bool *sck, bool *mosi,
                         bool *miso, bool *miso_contended);
 
+/*
+ * Probe what is downstream of MISO, which the plain level read cannot see: it
+ * samples our own pad, on our side of any series resistor.
+ *
+ * Releases MISO and reads it with the internal pull-up, then with the pull-down,
+ * then restores it. The ~50k internal resistors are large enough that a 330R in
+ * series is negligible, so this sees the far node:
+ *
+ *   pu=1, pd=0   high impedance downstream — a normal host input, OR an open
+ *                circuit. This probe cannot tell those apart; both are high-Z.
+ *   pu=0         something downstream is pulling LOW hard enough to beat a 50k
+ *                pull-up. That is a fault.
+ *   pd=1         something downstream is DRIVING high.
+ *
+ * Only runs with chip select released, and restores the driven-high state before
+ * returning, so a transaction starting immediately afterwards is unaffected.
+ */
+bool sd_slave_probe_miso(sd_slave_t *s, bool *pullup_reads, bool *pulldown_reads);
+
+/*
+ * Distinguish "open circuit" from "normal host input", which the static probe
+ * cannot: both are high impedance.
+ *
+ * Discharges the pin, then releases it to the internal ~50k pull-up and counts
+ * how long it takes to read high. That time is set by the capacitance on the
+ * node, and a connected wire plus a host input carries far more of it than a bare
+ * pad — tens of picofarads against a few. So the two differ by roughly an order
+ * of magnitude.
+ *
+ * A raw count means nothing on its own, so the same measurement is taken on
+ * SD_SLAVE_REF_PIN, which is deliberately left unconnected. That is the
+ * open-circuit baseline on this exact board at this exact temperature:
+ *
+ *   miso_ticks close to ref_ticks   nothing attached to MISO
+ *   miso_ticks well above           a wire and a load are present
+ */
+#ifndef SD_SLAVE_REF_PIN
+#define SD_SLAVE_REF_PIN 16      /* unused since the FPGA link was removed */
+#endif
+
+bool sd_slave_measure_rise(sd_slave_t *s, uint32_t *miso_ticks,
+                           uint32_t *ref_ticks);
+
 /* Run the emulator's deferred work. Call right after sd_slave_poll(), never
  * before: the ordering is the point — see block_pending in sd_emu.h. */
 void sd_slave_service(sd_slave_t *s);

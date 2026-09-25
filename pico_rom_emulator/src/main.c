@@ -35,6 +35,8 @@
 
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
+#include "hardware/watchdog.h"
+#include "hardware/structs/watchdog.h"
 
 #include "sd_storage.h"
 #include "sd_image.h"
@@ -46,6 +48,138 @@
 
 static sd_emu_t   emu;
 static sd_slave_t slave;
+
+/*
+ * Hang recovery.
+ *
+ * On 2026-09-24 the firmware stopped answering the network, and the LAN could
+ * not even resolve its MAC, while the USB device stayed enumerated the whole
+ * time. USB re-enumerates on every reset, so the absence of a new enumeration
+ * proved the chip had NOT rebooted: something was wedged, and clearing it
+ * needed a physical replug. There was no watchdog, so there was also no record
+ * of it afterwards — only an inference from timestamps.
+ *
+ * Core0 is the only core that pets the watchdog, and it does so only while
+ * core1's heartbeat is fresh. That covers both cores with one timer:
+ *
+ *   core0 wedged  -> nobody pets it            -> reset
+ *   core1 wedged  -> core0 sees a stale beat,
+ *                    records which core, stops -> reset
+ *
+ * core1's loop never blocks by design (sd_slave_poll and friends), so a stale
+ * heartbeat is a real fault and not just a busy pass. The margin is wide
+ * regardless: CORE1_STALE_MS is many thousands of loop iterations.
+ *
+ * The count survives the reset in a watchdog scratch register, which keeps its
+ * contents across a watchdog reboot, so /status can report that this happened
+ * and which core caused it instead of the evidence being lost.
+ */
+#define WD_TIMEOUT_MS    8000   /* RP2040 maximum is ~8.38 s */
+#define CORE1_STALE_MS   4000
+
+#define WD_SCRATCH_MAGIC 0x52534431u   /* "RSD1" */
+#define WD_SCRATCH_TAG   4
+#define WD_SCRATCH_CNT   5
+#define WD_SCRATCH_WHO   6
+
+static volatile uint32_t core1_beat_ms;
+
+/* Set once core1 has the emulator on the wire. Declared here because both
+ * the probe handshake below and the watchdog on core0 gate on it. */
+static volatile bool slave_running = false;
+
+/*
+ * Wire probes, requested by core0 and executed on core1.
+ *
+ * sd_slave_probe_miso(), sd_slave_measure_rise() and the contention check in
+ * sd_slave_read_pins() do not merely read pins: they inject instructions into
+ * the state machine, flip pad directions and change pull-ups. All of that
+ * belongs to core1, which owns the wire.
+ *
+ * Calling them straight from the HTTP handler — which is what /pins did when it
+ * was written — is a cross-core race on the PIO and pad registers, and the SDK
+ * helpers involved take hardware spinlocks with interrupts disabled. That is
+ * consistent with the failure that prompted the watchdog above: the chip stayed
+ * enumerated on USB but serviced no interrupts at all, so even the SDK's
+ * 1200-baud BOOTSEL request was ignored. A deadlock with interrupts masked
+ * looks exactly like that; a crash would not have kept the USB device alive.
+ *
+ * So core0 asks, core1 performs the probe between transactions, and core0 reads
+ * the result. Same shape as wifi_cfg_ready and the image lease: one owner, no
+ * locks.
+ */
+typedef enum {
+    PROBE_NONE = 0,
+    PROBE_MISO_PULLS,
+    PROBE_RISE_TIME,
+    PROBE_CONTENTION,
+} probe_kind_t;
+
+static struct {
+    volatile probe_kind_t req;
+    volatile bool         done;
+    volatile bool         ok;
+    volatile bool         pu, pd, contended;
+    volatile uint32_t     miso_ticks, ref_ticks;
+} probe;
+
+/* Ask core1 for a probe and wait for it. Bounded: core1 declines while chip
+ * select is asserted, and the host may hold it for a long time. */
+static bool probe_request(probe_kind_t kind) {
+    if (!slave_running || probe.req != PROBE_NONE) {
+        return false;
+    }
+    probe.done = false;
+    probe.ok   = false;
+    probe.req  = kind;
+
+    absolute_time_t deadline = make_timeout_time_ms(500);
+    while (!probe.done && !time_reached(deadline)) {
+        tight_loop_contents();
+    }
+    if (!probe.done) {
+        probe.req = PROBE_NONE;   /* give up; core1 may never have looked */
+        return false;
+    }
+    return probe.ok;
+}
+
+/* Runs on core1 only, and only with the bus idle. */
+static void probe_service(void) {
+    probe_kind_t kind = probe.req;
+    if (kind == PROBE_NONE || slave.cs_active) {
+        return;
+    }
+    bool ok = false;
+    switch (kind) {
+    case PROBE_MISO_PULLS: {
+        bool pu = false, pd = false;
+        ok = sd_slave_probe_miso(&slave, &pu, &pd);
+        probe.pu = pu; probe.pd = pd;
+        break;
+    }
+    case PROBE_RISE_TIME: {
+        uint32_t m = 0, r = 0;
+        ok = sd_slave_measure_rise(&slave, &m, &r);
+        probe.miso_ticks = m; probe.ref_ticks = r;
+        break;
+    }
+    case PROBE_CONTENTION: {
+        bool c = false;
+        ok = sd_slave_read_pins(&slave, NULL, NULL, NULL, NULL, &c);
+        probe.contended = c;
+        break;
+    }
+    default:
+        break;
+    }
+    probe.ok   = ok;
+    probe.req  = PROBE_NONE;
+    probe.done = true;
+}
+
+uint32_t rosco_wd_reboots(void)   { return watchdog_hw->scratch[WD_SCRATCH_CNT]; }
+uint32_t rosco_wd_last_core(void) { return watchdog_hw->scratch[WD_SCRATCH_WHO]; }
 
 /*
  * WiFi credentials, read by core1 and consumed by core0.
@@ -67,8 +201,6 @@ static volatile bool wifi_cfg_ready = false;
 
 /* Set once core1 has the wire up, so core0 can report status without reaching
  * into core1's state. */
-static volatile bool slave_running = false;
-
 bool rosco_sd_is_running(void) {
     return slave_running;
 }
@@ -93,9 +225,44 @@ void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors,
 }
 
 /* Pin levels and the MISO contention check, for diagnosing the host's side. */
+/*
+ * Instantaneous levels are plain pad reads and safe from either core; the
+ * contention check is not, so it goes through core1.
+ */
 bool rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
                         bool *contended) {
-    return sd_slave_read_pins(&slave, cs, sck, mosi, miso, contended);
+    if (!sd_slave_read_pins(&slave, cs, sck, mosi, miso, NULL)) {
+        return false;
+    }
+    if (contended) {
+        *contended = probe_request(PROBE_CONTENTION) ? probe.contended : false;
+    }
+    return true;
+}
+
+void rosco_sd_get_bus_state(bool *cs_active, bool *host_absent,
+                            bool *miso_driven) {
+    if (cs_active)   *cs_active   = slave.cs_active;
+    if (host_absent) *host_absent = slave.host_absent;
+    if (miso_driven) *miso_driven = slave.miso_driven;
+}
+
+bool rosco_sd_measure_rise(uint32_t *m, uint32_t *r) {
+    if (!probe_request(PROBE_RISE_TIME)) {
+        return false;
+    }
+    if (m) *m = probe.miso_ticks;
+    if (r) *r = probe.ref_ticks;
+    return true;
+}
+
+bool rosco_sd_probe_miso(bool *pu, bool *pd) {
+    if (!probe_request(PROBE_MISO_PULLS)) {
+        return false;
+    }
+    if (pu) *pu = probe.pu;
+    if (pd) *pd = probe.pd;
+    return true;
 }
 
 /* Bytes we handed the PIO during the current/last transaction. */
@@ -285,9 +452,12 @@ static void core1_entry(void) {
     absolute_time_t next_report = make_timeout_time_ms(1000);
 
     while (true) {
+        core1_beat_ms = to_ms_since_boot(get_absolute_time());
+
         sd_slave_poll(&slave);
         sd_slave_service(&slave);   /* deferred block fetch, after R1 is queued */
         sd_image_service(sd_slave_bus_busy(&slave));
+        probe_service();            /* core0's /pins requests, bus idle only */
 
         /*
          * Bring-up telemetry, and it must NEVER run while a transaction is in
@@ -349,6 +519,21 @@ static void core1_entry(void) {
 int main(void) {
     stdio_init_all();
 
+    /* Was the last boot a watchdog reset, and if so, which core stalled?
+     * Scratch survives a watchdog reboot but holds junk after power-on, so a
+     * magic word distinguishes the two. */
+    if (watchdog_caused_reboot() &&
+        watchdog_hw->scratch[WD_SCRATCH_TAG] == WD_SCRATCH_MAGIC) {
+        watchdog_hw->scratch[WD_SCRATCH_CNT]++;
+        printf("[WD] recovered from a hang (count %lu, stalled core %lu)\n",
+               (unsigned long)watchdog_hw->scratch[WD_SCRATCH_CNT],
+               (unsigned long)watchdog_hw->scratch[WD_SCRATCH_WHO]);
+    } else {
+        watchdog_hw->scratch[WD_SCRATCH_TAG] = WD_SCRATCH_MAGIC;
+        watchdog_hw->scratch[WD_SCRATCH_CNT] = 0;
+        watchdog_hw->scratch[WD_SCRATCH_WHO] = 0;
+    }
+
     multicore_launch_core1(core1_entry);
 
     /* Wait for core1 to hand over the credentials it read from the card.
@@ -368,7 +553,27 @@ int main(void) {
 
     serial_bridge_init();
 
+    /*
+     * Armed only now. Everything above is legitimately slow — core1's card
+     * work, then WiFi association — and would trip an 8 s timer on a cold boot
+     * with no card or no access point.
+     */
+    watchdog_enable(WD_TIMEOUT_MS, true);
+
     while (true) {
+        uint32_t now  = to_ms_since_boot(get_absolute_time());
+        uint32_t beat = core1_beat_ms;
+
+        if (!slave_running || (now - beat) < CORE1_STALE_MS) {
+            /* Before slave_running, core1 is still doing card init and is not
+             * yet beating; it has its own bounded deadline above. */
+            watchdog_update();
+        } else {
+            /* Leave the record before going down. If core0 is the one that
+             * wedges, it never gets here and this stays 0. */
+            watchdog_hw->scratch[WD_SCRATCH_WHO] = 1;
+        }
+
         web_server_poll();
         serial_bridge_poll();
         sleep_ms(1);

@@ -476,3 +476,55 @@ touched at all? If so the SD path is a bystander.
 Added `GET /pins` for this: instantaneous pad levels plus the MISO contention
 check, which only runs while chip select is released because it injects an
 instruction into the state machine.
+
+## R17 — a wedge that looked like a reboot, and how to tell them apart (2026-09-24)
+
+The firmware stopped answering the network during a program load from rosco's menu, and
+stayed down. The obvious readings — watchdog reset, hard fault, brownout on rosco's 5V rail
+dragging the Pico with it — are all wrong, and one cheap check rules out every one of them.
+
+**Every RP2040 reset re-enumerates USB.** So the creation time of the CDC device node is the
+time of the last boot:
+
+```
+stat -c %y /dev/ttyACM0        # last enumeration = last boot
+lsusb -d 2e8a:                 # device number changes on every re-enumeration
+```
+
+Here that timestamp was 11 s after the `.uf2` was built — i.e. the flash — and it did not
+change again across the whole outage. The chip had not restarted. It follows that it was not a
+watchdog (there was none), not a fault that reset it, and not a loss of the Pico's 3.3V rail,
+because losing the rail drops the USB device.
+
+Two further observations narrowed it to a deadlock rather than a crash:
+
+- ARP for the Pico's address went INCOMPLETE. The WiFi link was gone, not just TCP.
+- `stty -F /dev/ttyACM0 1200` did not re-enumerate it. The SDK's BOOTSEL-via-baud path runs
+  from the USB interrupt, so its silence means **no interrupts were being serviced** while the
+  chip remained powered and enumerated. A crash leaves the USB IRQ alive. A hardware spinlock
+  taken with interrupts disabled does not.
+
+**Cause.** The `/pins` diagnostics added earlier that day called `sd_slave_probe_miso()`,
+`sd_slave_measure_rise()` and the contention check in `sd_slave_read_pins()` directly from the
+HTTP handler on core0. Those are not pin reads: they inject instructions into the PIO state
+machine and change pad directions and pull-ups — core1's property — and the SDK helpers take
+spinlocks with interrupts off. Sustained CMD17 traffic is the window that makes the collision
+likely, which is when it died.
+
+**Fix.** Core0 requests a probe, core1 performs it between transactions and publishes the
+result, core0 reads it with a 500 ms bound. Same one-owner-no-locks shape as `wifi_cfg_ready`
+and the image lease. Note that diagnostics have now broken the thing they were measuring
+twice: once via blocking `printf` (see the comment in main.c's telemetry block) and once here.
+A probe that touches the wire is not read-only.
+
+**Guard.** A dual-core watchdog: core0 pets it only while core1's heartbeat is fresh, so
+either core wedging resets within 8 s. The count and which core stalled survive in watchdog
+scratch registers (magic word to distinguish a watchdog reboot from power-on junk) and appear
+in `/status` as `wd_reboots` / `wd_stalled_core` — so a recurrence is a recorded number rather
+than an inference from filesystem timestamps.
+
+**Incidental result.** The MISO continuity measurement finally resolved once averaged over 256
+trials: 7779 ticks to charge MISO versus 2019 on an unconnected reference pin. The wire and its
+load are present, which clears the 330R series resistor and the connection end to end. The same
+read showed CS/SCK/MOSI all high, i.e. rosco powered and idle; an earlier read of 0/0/0 through
+the dividers had genuinely meant rosco was powered off.
