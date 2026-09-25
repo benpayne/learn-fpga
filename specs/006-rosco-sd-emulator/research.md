@@ -282,3 +282,74 @@ returns early until cyw43 has actually initialised.
 Related: `stty -F /dev/ttyACM0 1200` reboots the board into BOOTSEL —
 `PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE` defaults to 1 in SDK 2.0.0. No root,
 unlike `picotool reboot -f -u`. Wrapped in `flash.sh`.
+
+---
+
+## R13: WORKING — rosco boots from the emulated card (2026-09-24)
+
+    Searching for boot media... SDHC card; Loading.......
+    Loaded 31228 bytes in ~2 sec.
+    rosco_m68k [FW:6B.00]: SD Card Menu - (c) 2020 Xark, MIT License
+    Dir: /     <Mem 1024K  Uptime 00:04>
+    Press A-U to run, 0-0 for dir, RETURN for prompt, SPACE to reload:
+
+rosco r1.23 initialises the Pico as an SDHC card, mounts the FAT16 image, loads
+ROSCODE1.BIN (31228 bytes, 61 sectors) and runs it. All 22 files and the DWIN_SET
+directory list with correct sizes. 116 block reads, zero read errors, zero
+misframes, every transaction complete.
+
+### The fixes, in the order they were needed
+
+| Fix | Symptom it removed |
+|---|---|
+| Decoupling caps + resistor dividers instead of the TXS0108E | Pico browning out whenever rosco was reset |
+| MISO parked high across CS-high, tri-stated when the host is absent | `wait_for_card()` never saw 0xFF, so every command but CMD0 was silently withheld |
+| Wait for SCK low before enabling the SM | Byte framing one bit early; CMD0 decoded as CMD10 |
+| Assemble the whole CMD17 response atomically | Host skipped the 0xFE token as "busy" and took a data byte as R1 |
+| No printf while CS is asserted | Telemetry stalling the core1 loop mid-payload |
+| `push noblock` instead of autopush on RX | A full receive FIFO stalling the state machine, freezing both directions |
+| DMA-driven response | Payload depending on core1 being scheduled for ~514 byte-times |
+| CMD10 removed | A misframed CMD17 answered with a CID block the host accepted as a sector |
+
+### What this cost, and what it teaches
+
+Three bugs had the same shape: the emulator produced correct bytes but was wrong
+about WHEN they became visible. The host's two-phase polling makes that part of
+the protocol contract — `0xFE` is ambiguous between "busy" (bit 7 set) and "data
+token", so R1 and token ordering is load-bearing, and `BBSD_read_block` checks no
+CRC, so a late byte is accepted as data rather than rejected.
+
+The host-side test harness models the wire faithfully and still missed all three,
+because it had no FIFO and no notion of latency. A protocol model without timing
+cannot catch timing bugs; the counters on real hardware are what found them.
+
+Four diagnoses of mine were confidently wrong and worth recording as a pattern:
+
+- **CMD10 was a phantom.** Four frames decoding as index 10 looked like intent; it
+  appears nowhere in rosco's driver. Implementing it then suppressed the very
+  evidence needed later, because those frames stopped being logged as unknown —
+  and worse, it created a silent-corruption path.
+- **`badend: 0` read as reassurance.** The end-bit check passed on all 100
+  corrupted frames because the shift produced `0xFF` as the final byte. A check
+  that cannot fail on the bug at hand is not evidence.
+- **"Undercounting" dismissed a real truncation.** Arithmetic on the transmit total
+  disproved it in one step.
+- **`VCCA > VCCB` blamed for the brownouts.** It correlated with the marginality,
+  not the failure; rosco powered and idle was the cleanest boot of the three.
+
+Each correction came from the other agent reasoning over driver source or
+arithmetic rather than from instrumentation. The instrumentation made the
+corrections *checkable*, which is a different and lesser thing than finding them.
+
+### Still open
+
+- **No retry anywhere in the host.** `BBSD_read_block` makes one attempt and
+  `fl_fread` breaks on failure, so any single bad read is fatal. Reliability has to
+  be structural, which is what the DMA path now provides.
+- **Byte alignment still depends on restarting the SM before the host's first
+  clock.** The SCK-low guard makes that safe rather than guaranteed. Resynchronising
+  in PIO on the CS edge would remove CPU latency from the path entirely.
+- **Reset automation** (`POST /rosco/reset`) is implemented but unwired; the
+  switching part is outstanding.
+- **Next test:** running a program from the menu, which exercises reads through
+  rosco's SD *library* rather than the firmware loader.
