@@ -49,7 +49,19 @@ bit:
     in pins, 1              ; sample MOSI, same edge the host samples on
     wait 0 pin 1            ; SCK falling edge
     jmp y--, bit
-.wrap                       ; autopush (threshold 8) has delivered the RX byte
+    push noblock            ; deliver the byte, DISCARDING it if the FIFO is
+                            ; full rather than stalling.
+                            ;
+                            ; Autopush was used here and it blocks when the
+                            ; 4-deep RX FIFO fills. Any CPU delay longer than
+                            ; about four byte-times mid-payload then stalled the
+                            ; state machine, which stops shifting MISO too — so
+                            ; a 512-byte transfer died with both directions
+                            ; frozen at the same instant. Losing a received byte
+                            ; during a data payload costs nothing, because no
+                            ; commands arrive there; stalling costs the whole
+                            ; block.
+.wrap
 
 % c-sdk {
 #include "hardware/clocks.h"
@@ -80,10 +92,11 @@ static inline void sd_slave_program_init(PIO pio, uint sm, uint offset,
     pio_sm_set_consecutive_pindirs(pio, sm, mosi_pin, 2, false);
     pio_sm_set_consecutive_pindirs(pio, sm, miso_pin, 1, false);
 
-    /* MSB first in both directions. Autopush at 8 delivers whole RX bytes;
-     * autopull stays OFF because the program uses PULL NOBLOCK to substitute
-     * 0xFF when we have nothing queued. */
-    sm_config_set_in_shift(&c, false, true, 8);
+    /* MSB first in both directions. Autopush is OFF: the program pushes with
+     * PUSH NOBLOCK so a full RX FIFO drops a byte instead of stalling the state
+     * machine. Autopull is OFF too, so PULL NOBLOCK can substitute 0xFF when we
+     * have nothing queued. */
+    sm_config_set_in_shift(&c, false, false, 8);
     sm_config_set_out_shift(&c, false, false, 8);
 
     /* Full speed. The point is not throughput — the host is glacial — but
