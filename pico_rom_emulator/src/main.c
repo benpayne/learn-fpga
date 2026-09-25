@@ -283,14 +283,33 @@ static void core1_entry(void) {
         sd_slave_service(&slave);   /* deferred block fetch, after R1 is queued */
         sd_image_service(sd_slave_bus_busy(&slave));
 
-        /* Bring-up telemetry. Costs a compare per pass and turns "rosco does
-         * not see the card" into something with a direction. */
-        if (!seen_first_edge && slave.stat_rx_bytes > 0) {
+        /*
+         * Bring-up telemetry, and it must NEVER run while a transaction is in
+         * flight.
+         *
+         * printf here goes to USB CDC, which BLOCKS when the host is not
+         * draining the buffer. A block read has to keep feeding the PIO for 514
+         * byte-times; stalling anywhere in that window truncates the payload,
+         * and the host cannot recover because BBSD_read_block clocks all 512
+         * data bytes plus CRC unconditionally once it has seen the 0xFE token.
+         *
+         * That is exactly what happened: block 0 read completely, then the
+         * one-second timer fired during the block 2048 payload, printf blocked,
+         * and only 5 of 512 data bytes went out. Both the transmit and receive
+         * counts stopped at the same instant, which is what gave it away. The
+         * diagnostics were breaking the thing they were measuring.
+         *
+         * So all reporting waits for chip select to be deasserted. An idle bus
+         * cannot be mid-payload.
+         */
+        bool bus_idle = !slave.cs_active;
+
+        if (bus_idle && !seen_first_edge && slave.stat_rx_bytes > 0) {
             seen_first_edge = true;
             printf("[WIRE] first activity from the host: CS asserted, "
                    "%lu bytes clocked\n", (unsigned long)slave.stat_rx_bytes);
         }
-        if (time_reached(next_report)) {
+        if (bus_idle && time_reached(next_report)) {
             next_report = make_timeout_time_ms(1000);
             if (emu.stat_commands != last_reported_cmds) {
                 last_reported_cmds = emu.stat_commands;
