@@ -30,38 +30,32 @@
 
 .program sd_slave
 
-.wrap_target
+; CS is the JMP pin. Spinning on it HERE, inside the state machine, is the whole
+; point: the CPU is no longer involved in starting a transaction, so its latency
+; cannot shift byte alignment.
+;
+; Previously the CPU stopped and restarted the machine on each CS edge. Polling
+; was too late — begin three bits into the host's first byte and every boundary is
+; three bits out for the rest of the transaction — and moving that to a GPIO
+; interrupt collided with the cyw43 driver's own use of the GPIO bank and hung
+; both cores. From here it is one instruction of latency, about 8ns.
+restart:
+    jmp pin, restart        ; while CS is HIGH (idle), spin
+    wait 0 pin 1            ; CS asserted; begin only once SCK is low, so the
+                            ; first `wait 1` below catches a real rising edge
 byte:
-    mov x, !null            ; X = all ones: what PULL NOBLOCK substitutes when
-                            ; the TX FIFO is empty, so an unserviced FIFO reads
-                            ; as 0xFF. For SD that means "idle or busy", which
-                            ; is exactly what rosco's wait_for_card() polls for
-                            ; — so being late is harmless rather than fatal.
-                            ; Set per byte (1 cycle, irrelevant at these
-                            ; speeds) so a CPU-side restart needs no fixup.
-    pull noblock            ; OSR <- TX FIFO, else X
-    set y, 7                ; 8 bits per byte
+    mov x, !null            ; empty TX FIFO reads as 0xFF = SD "busy"
+    pull noblock
+    set y, 7
 bit:
-    out pins, 1             ; drive MISO. First time round this lands before
-                            ; the first rising edge; afterwards just after each
-                            ; falling edge. Both are mode 0.
-    wait 1 pin 1            ; SCK rising edge
-    in pins, 1              ; sample MOSI, same edge the host samples on
-    wait 0 pin 1            ; SCK falling edge
+    out pins, 1             ; MISO out, on the falling edge
+    wait 1 pin 1            ; SCK rising
+    in pins, 1              ; MOSI in, same edge the host samples on
+    wait 0 pin 1            ; SCK falling
     jmp y--, bit
-    push noblock            ; deliver the byte, DISCARDING it if the FIFO is
-                            ; full rather than stalling.
-                            ;
-                            ; Autopush was used here and it blocks when the
-                            ; 4-deep RX FIFO fills. Any CPU delay longer than
-                            ; about four byte-times mid-payload then stalled the
-                            ; state machine, which stops shifting MISO too — so
-                            ; a 512-byte transfer died with both directions
-                            ; frozen at the same instant. Losing a received byte
-                            ; during a data payload costs nothing, because no
-                            ; commands arrive there; stalling costs the whole
-                            ; block.
-.wrap
+    push noblock            ; drop rather than stall on a full RX FIFO
+    jmp pin, restart        ; CS released between bytes: resynchronise
+    jmp byte
 
 % c-sdk {
 #include "hardware/clocks.h"
@@ -73,7 +67,7 @@ bit:
  */
 static inline void sd_slave_program_init(PIO pio, uint sm, uint offset,
                                          uint mosi_pin, uint sck_pin,
-                                         uint miso_pin) {
+                                         uint miso_pin, uint cs_pin) {
     pio_sm_config c = sd_slave_program_get_default_config(offset);
 
     sm_config_set_in_pins(&c, mosi_pin);     /* IN base: MOSI, SCK at +1 */
@@ -83,12 +77,17 @@ static inline void sd_slave_program_init(PIO pio, uint sm, uint offset,
      * program itself only ever uses SET on the Y register, which is a
      * different destination and does not collide. */
     sm_config_set_set_pins(&c, miso_pin, 1);
+    /* `jmp pin` tests chip select, so the program can wait for it itself. */
+    sm_config_set_jmp_pin(&c, cs_pin);
 
     /* MOSI and SCK are inputs to us; MISO starts as an input too (released),
      * and sd_slave_bus_drive() turns it around once CS is asserted. */
     pio_gpio_init(pio, mosi_pin);
     pio_gpio_init(pio, sck_pin);
     pio_gpio_init(pio, miso_pin);
+    /* CS stays a plain input; the program only tests it via jmp pin. */
+    gpio_init(cs_pin);
+    gpio_set_dir(cs_pin, GPIO_IN);
     pio_sm_set_consecutive_pindirs(pio, sm, mosi_pin, 2, false);
     pio_sm_set_consecutive_pindirs(pio, sm, miso_pin, 1, false);
 

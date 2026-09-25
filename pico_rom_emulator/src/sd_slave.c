@@ -56,8 +56,6 @@ static void miso_drive(sd_slave_t *s, bool drive) {
  * inter-bit gap, so the restart now lands before the first clock rather than
  * somewhere in the middle of the first byte.
  */
-static sd_slave_t *irq_slave = NULL;
-static void cs_irq(uint gpio, uint32_t events);
 
 /*
  * Re-entrancy guard for cs_transition().
@@ -154,11 +152,23 @@ static void bus_acquire(sd_slave_t *s) {
      * Bounded: if SCK is stuck high there is nothing to synchronise to, and
      * spinning forever here would take the emulator down.
      */
+    /*
+     * Bounded tightly, because this now runs in the chip-select INTERRUPT.
+     *
+     * The bound was 100000 iterations, roughly 0.8ms. That was tolerable in the
+     * polling loop and is not in an interrupt handler: it blocks the SD card's
+     * own DMA completion interrupt on this core, which showed up immediately as
+     * "Notification wait timed out in spi_transfer" during the directory parse.
+     *
+     * Half a clock period is all that is needed — the host's bit time is around
+     * a microsecond — so 2000 iterations (~16us) is generous and still short
+     * enough not to disturb anything else.
+     */
     uint32_t guard = 0;
-    while (gpio_get(s->pin_sck) && ++guard < 100000u) {
+    while (gpio_get(s->pin_sck) && ++guard < 2000u) {
         tight_loop_contents();
     }
-    if (guard >= 100000u) {
+    if (guard >= 2000u) {
         s->stat_sck_stuck_high++;
     }
 
@@ -201,7 +211,7 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
 
     s->offset = pio_add_program(pio, &sd_slave_program);
     sd_slave_program_init(pio, s->sm, s->offset,
-                          s->pin_mosi, s->pin_sck, s->pin_miso);
+                          s->pin_mosi, s->pin_sck, s->pin_miso, s->pin_cs);
 
     /* CS is a plain GPIO input we poll. Pulled up so an unconnected or
      * floating select reads as "not selected" rather than latching us into a
@@ -210,17 +220,25 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     gpio_set_dir(s->pin_cs, GPIO_IN);
     gpio_pull_up(s->pin_cs);
 
-    /* Start with MISO driven high and the SM stopped until CS is asserted. */
-    bus_release(s);
+    /* MISO driven high, and the state machine left RUNNING: it parks itself on
+     * `jmp pin` until CS is asserted. */
+    miso_drive(s, true);
+    pio_sm_set_enabled(s->pio, s->sm, true);
 
-    /* CS by interrupt, so the state machine restarts within a microsecond of the
-     * edge rather than whenever the loop next runs. Registered from whichever
-     * core calls this — core1 — because GPIO interrupt enables are per-core. */
-    irq_slave = s;
-    gpio_set_irq_enabled_with_callback(s->pin_cs,
-                                       GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE,
-                                       true, &cs_irq);
-
+    /*
+     * No GPIO interrupt here, deliberately.
+     *
+     * Handling CS by interrupt looked like the way to cut restart latency, but
+     * gpio_set_irq_enabled_with_callback() installs a BANK-WIDE callback and the
+     * cyw43 driver uses GPIO interrupts of its own. The two collide, and the
+     * handler can end up running on core0 inside the network stack while core1 is
+     * in the same code — which a single-core flag cannot guard. It hung both
+     * cores twice, each time needing a physical BOOTSEL replug.
+     *
+     * The state machine waits on CS itself now (jmp pin in sd_slave.pio), so
+     * alignment no longer depends on CPU latency at all and this code only has to
+     * keep bookkeeping roughly in step.
+     */
     return true;
 }
 
@@ -235,7 +253,8 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
     cs_busy = true;
 
     if (cs_low) {
-        bus_acquire(s);
+        /* The state machine is already running and has synchronised itself on the
+         * CS edge; nothing to restart. Only bookkeeping happens here. */
         sd_emu_cs_assert(s->emu);
         s->stat_transactions++;
         s->tx_log_count   = 0;
@@ -251,7 +270,13 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
         s->txn_log_next = (uint8_t)((s->txn_log_next + 1) % SD_SLAVE_TXN_LOG);
         if (s->txn_log_count < SD_SLAVE_TXN_LOG) s->txn_log_count++;
 
-        bus_release(s);
+        /* Abort any outgoing transfer the host walked away from, but leave the
+         * state machine running — it resynchronises itself via jmp pin. */
+        if (s->dma_chan >= 0 && dma_channel_is_busy((uint)s->dma_chan)) {
+            dma_channel_abort((uint)s->dma_chan);
+            s->stat_dma_aborts++;
+        }
+        pio_sm_clear_fifos(s->pio, s->sm);
         sd_emu_cs_deassert(s->emu);
     }
 
@@ -260,14 +285,6 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
     s->last_activity_ms = to_ms_since_boot(get_absolute_time());
 
     cs_busy = false;
-}
-
-static void cs_irq(uint gpio, uint32_t events) {
-    (void)events;
-    sd_slave_t *s = irq_slave;
-    if (s && gpio == s->pin_cs) {
-        cs_transition(s, !gpio_get(s->pin_cs));
-    }
 }
 
 void sd_slave_poll(sd_slave_t *s) {
