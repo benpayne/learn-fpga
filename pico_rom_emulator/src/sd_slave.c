@@ -59,6 +59,23 @@ static void miso_drive(sd_slave_t *s, bool drive) {
 static sd_slave_t *irq_slave = NULL;
 static void cs_irq(uint gpio, uint32_t events);
 
+/*
+ * Re-entrancy guard for cs_transition().
+ *
+ * It is reached from two contexts on the same core: the polling loop and the
+ * chip-select interrupt. Without a guard the interrupt can preempt the loop
+ * midway through a transition — between stopping the state machine and
+ * reconfiguring it, say — and the two interleave into a state neither intended.
+ * That hung both cores hard enough that even the 1200-baud BOOTSEL reset stopped
+ * working, which needs a physical replug to recover.
+ *
+ * A plain flag is sufficient here precisely because both contexts are on one
+ * core: the interrupt cannot run while the loop holds it and then resume into the
+ * middle of it. If the interrupt is dropped for that reason the loop re-checks
+ * the pin level on its next pass, so no edge is lost permanently.
+ */
+static volatile bool cs_busy = false;
+
 static void bus_release(sd_slave_t *s) {
     /*
      * MISO stays an OUTPUT, parked high, even with CS deasserted.
@@ -212,9 +229,10 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
 /* Runs in interrupt context. Kept short: PIO register writes and the bounded
  * SCK-low spin only — no printf, no card access. */
 static void cs_transition(sd_slave_t *s, bool cs_low) {
-    if (cs_low == s->cs_active) {
+    if (cs_low == s->cs_active || cs_busy) {
         return;
     }
+    cs_busy = true;
 
     if (cs_low) {
         bus_acquire(s);
@@ -240,6 +258,8 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
     s->cs_active        = cs_low;
     s->host_absent      = false;      /* an edge is proof of life either way */
     s->last_activity_ms = to_ms_since_boot(get_absolute_time());
+
+    cs_busy = false;
 }
 
 static void cs_irq(uint gpio, uint32_t events) {
