@@ -233,3 +233,11 @@ void sd_slave_poll(sd_slave_t *s) {
         s->stat_tx_bytes++;
     }
 }
+
+/* Deferred work runs here, after the FIFO has been fed, so a command's R1 is
+ * already queued for transmission before a backing-store read blocks us. */
+void sd_slave_service(sd_slave_t *s) {
+    if (s->cs_active && !s->host_absent) {
+        sd_emu_service(s->emu);
+    }
+}

@@ -314,9 +314,14 @@ static void execute_command(sd_emu_t *e) {
 
     case 17:  /* READ_SINGLE_BLOCK. We report SDHC, so arg is a block index
                * and needs no scaling — rosco's BBSD_read_block() already
-               * passes the raw block number for BBSD_CARD_TYPE_SDHC. */
+               * passes the raw block number for BBSD_CARD_TYPE_SDHC.
+               *
+               * R1 now, data later: see block_pending in the header. Nothing
+               * but 0xFF may reach the host between the R1 and the 0xFE token,
+               * and that is guaranteed by the token not existing yet. */
         respond_r1(e, current_r1(e));
-        serve_block(e, arg);
+        e->pending_block = arg;
+        e->block_pending = true;
         break;
 
     case 55:  /* APP_CMD — next command is an ACMD */
@@ -360,6 +365,14 @@ static void execute_command(sd_emu_t *e) {
     }
 }
 
+void sd_emu_service(sd_emu_t *e) {
+    if (!e->block_pending) {
+        return;
+    }
+    e->block_pending = false;
+    serve_block(e, e->pending_block);
+}
+
 /* ------------------------------------------------------------------ public */
 
 void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
@@ -401,6 +414,7 @@ void sd_emu_cs_assert(sd_emu_t *e) {
 
 void sd_emu_cs_deassert(sd_emu_t *e) {
     e->cmd_len = 0;
+    e->block_pending = false;   /* the host abandoned the read */
     txq_reset(e);
     /* acmd_pending deliberately survives. rosco's raw_sd_acommand() calls
      * raw_sd_command(55) then raw_sd_command(41), and each of those asserts CS

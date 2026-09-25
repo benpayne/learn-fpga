@@ -280,6 +280,7 @@ static void core1_entry(void) {
 
     while (true) {
         sd_slave_poll(&slave);
+        sd_slave_service(&slave);   /* deferred block fetch, after R1 is queued */
         sd_image_service(sd_slave_bus_busy(&slave));
 
         /* Bring-up telemetry. Costs a compare per pass and turns "rosco does

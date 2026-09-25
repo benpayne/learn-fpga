@@ -66,6 +66,14 @@ static bool cs_asserted = false;
 static uint8_t xfer(uint8_t mosi) {
     uint8_t miso = sd_emu_tx_pop(&emu);   /* decided before the byte starts */
     sd_emu_rx_byte(&emu, mosi);           /* complete when the byte ends    */
+
+    /* The transport tops up the outgoing FIFO and only then runs deferred work,
+     * so a command's R1 is on its way before a block fetch blocks. Modelled
+     * here in the same order, because getting it wrong is the bug this exists
+     * to catch: the host skips a 0xFE while polling for R1, so the token must
+     * never be the first byte it can see. */
+    sd_emu_service(&emu);
+
     mosi_static = (mosi & 1u) ? 0xFFu : 0x00u;
     return miso;
 }
@@ -485,6 +493,7 @@ int main(void) {
                 sd_emu_cs_assert(&t);
                 uint8_t cmd17[6] = {0x40|17, 0, 0, 0, 0, 0xFF};
                 for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, cmd17[k]);
+                sd_emu_service(&t);
                 (void)sd_emu_tx_pop(&t);                  /* R1 */
                 if (sd_emu_tx_pop(&t) == SD_TOKEN_BLOCK_START) {
                     all_fail = false;                     /* served data! */
@@ -513,6 +522,7 @@ int main(void) {
                             (uint8_t)(last >> 24), (uint8_t)(last >> 16),
                             (uint8_t)(last >> 8),  (uint8_t)last, 0xFF};
         for (int k = 0; k < 6; k++) sd_emu_rx_byte(&t, cmd17[k]);
+        sd_emu_service(&t);            /* the fetch is deferred; transport runs it */
         uint8_t r1 = sd_emu_tx_pop(&t);
         uint8_t tok = sd_emu_tx_pop(&t);
         check(r1 == SD_R1_IDLE && tok == SD_TOKEN_BLOCK_START,

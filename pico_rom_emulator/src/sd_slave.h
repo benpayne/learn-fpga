@@ -117,4 +117,8 @@ void sd_slave_poll(sd_slave_t *s);
  * host holding CS low through a divider would block image swaps forever. */
 bool sd_slave_bus_busy(const sd_slave_t *s);
 
+/* Run the emulator's deferred work. Call right after sd_slave_poll(), never
+ * before: the ordering is the point — see block_pending in sd_emu.h. */
+void sd_slave_service(sd_slave_t *s);
+
 #endif /* SD_SLAVE_H */

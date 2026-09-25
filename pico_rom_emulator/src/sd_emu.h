@@ -42,6 +42,25 @@ typedef struct {
     bool     idle;          /* true until ACMD41 completes, mirrors R1 bit 0 */
     bool     acmd_pending;  /* previous command was CMD55 */
 
+    /*
+     * Deferred block fetch.
+     *
+     * CMD17 used to queue R1 and then read the backing store synchronously,
+     * inside the transport's receive-drain step. The transport only tops up the
+     * hardware FIFO afterwards, so the R1 sat in a software queue for the whole
+     * ~1ms read while the host clocked filler. That matters because the host
+     * skips 0xFE as "busy" when polling for R1 (it tests bit 7, not == 0xFF), so
+     * if the first byte it catches is the data token it discards it, takes the
+     * first DATA byte as the R1 instead, and then aborts on the byte after that.
+     * For block 0 — an MBR starting with zeroes — that reads as 0x00 and the
+     * read is abandoned.
+     *
+     * So the R1 is queued and the fetch deferred: the transport pushes R1 to the
+     * FIFO first, then calls sd_emu_service() to do the read.
+     */
+    bool     block_pending;
+    uint32_t pending_block;
+
     /* --- command framing --- */
     uint8_t  cmd[6];
     uint8_t  cmd_len;       /* 0 = not currently collecting a command */
@@ -106,6 +125,14 @@ void sd_emu_cs_deassert(sd_emu_t *e);
 
 /* One byte clocked in from the host, CS low. */
 void sd_emu_rx_byte(sd_emu_t *e, uint8_t b);
+
+/*
+ * Perform any deferred work — currently a pending CMD17 fetch. Call from the
+ * transport loop AFTER topping up the outgoing FIFO, so the R1 is already on
+ * its way before the backing store is touched. May block for the duration of a
+ * read.
+ */
+void sd_emu_service(sd_emu_t *e);
 
 /* Next byte to clock out, or 0xFF when nothing is queued. */
 uint8_t sd_emu_tx_pop(sd_emu_t *e);
