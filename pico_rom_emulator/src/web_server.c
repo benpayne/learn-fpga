@@ -28,6 +28,8 @@ extern void     rosco_sd_get_unknown_log(char *dst, int cap);
 extern void     rosco_sd_get_txn_log(char *dst, int cap);
 extern void     rosco_sd_get_lba_log(char *dst, int cap);
 extern void     rosco_sd_get_tx_log(char *dst, int cap);
+extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
+                                   bool *contended);
 extern void     rosco_sd_reset_host(uint32_t hold_ms);
 #include "serial_bridge.h"
 
@@ -572,6 +574,18 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
     if (strcmp(conn->method, "GET") == 0) {
         if (strcmp(conn->path, "/") == 0) {
             handle_get_root(tpcb, conn);
+        } else if (strcmp(conn->path, "/pins") == 0) {
+            bool cs=0, sck=0, mosi=0, miso=0, cont=0;
+            bool tested = rosco_sd_read_pins(&cs, &sck, &mosi, &miso, &cont);
+            char j[320];
+            snprintf(j, sizeof(j),
+                     "{\"cs\":%d,\"sck\":%d,\"mosi\":%d,\"miso\":%d,"
+                     "\"miso_contended\":%s,\"tested\":%s,"
+                     "\"note\":\"miso_contended means we drove MISO high and "
+                     "read it low: something else is driving that line\"}",
+                     cs, sck, mosi, miso,
+                     cont ? "true" : "false", tested ? "true" : "false");
+            send_json(tpcb, conn, "200 OK", j);
         } else if (strcmp(conn->path, "/status") == 0) {
             handle_get_status(tpcb, conn);
         } else if (strcmp(conn->path, "/serial") == 0) {

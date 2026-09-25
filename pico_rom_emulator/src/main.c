@@ -92,6 +92,12 @@ void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors,
     if (byte_addressed)  *byte_addressed  = emu.stat_byte_addressed;
 }
 
+/* Pin levels and the MISO contention check, for diagnosing the host's side. */
+bool rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
+                        bool *contended) {
+    return sd_slave_read_pins(&slave, cs, sck, mosi, miso, contended);
+}
+
 /* Bytes we handed the PIO during the current/last transaction. */
 void rosco_sd_get_tx_log(char *dst, int cap) {
     int p = 0; dst[0] = '\0';

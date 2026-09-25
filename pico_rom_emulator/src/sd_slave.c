@@ -362,6 +362,31 @@ void sd_slave_poll(sd_slave_t *s) {
 }
 
 
+bool sd_slave_read_pins(sd_slave_t *s, bool *cs, bool *sck, bool *mosi,
+                        bool *miso, bool *miso_contended) {
+    if (cs)   *cs   = gpio_get(s->pin_cs);
+    if (sck)  *sck  = gpio_get(s->pin_sck);
+    if (mosi) *mosi = gpio_get(s->pin_mosi);
+    if (miso) *miso = gpio_get(s->pin_miso);
+    if (miso_contended) *miso_contended = false;
+
+    /* The contention test injects an instruction, so only with the bus idle —
+     * the program is then parked on `jmp pin` and nothing is in flight. */
+    if (s->cs_active || !s->miso_driven) {
+        return false;
+    }
+
+    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+    /* Let the pad settle; a series resistor into a capacitive load is slow
+     * compared with a single instruction. */
+    busy_wait_us(5);
+    bool readback_high = gpio_get(s->pin_miso);
+
+    if (miso) *miso = readback_high;
+    if (miso_contended) *miso_contended = !readback_high;
+    return true;
+}
+
 void sd_slave_service(sd_slave_t *s) {
     if (s->cs_active && !s->host_absent) {
         sd_emu_service(s->emu);

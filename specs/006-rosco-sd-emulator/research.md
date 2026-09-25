@@ -421,3 +421,58 @@ mid-byte transaction would misalign once and self-correct at the next
 
 Still outstanding: the reset transistor is unwired, so `POST /rosco/reset` pulses
 nothing and every test needs a human. That is the main remaining drag.
+
+## R15: Correction to R3 — the MFP leaves SCK HIGH, not low (2026-09-24)
+
+R3 states that on the MFP path SCK idles low. That is wrong, and it was told to
+the rosco-side agent as well.
+
+Reading `GET /pins` with rosco powered and idle returns `sck: 1`. Looking again at
+`mfp_gpio_spi.h`, both `spi_send_byte` and `spi_read_byte` end every bit with "set
+SCK high", so the line sits HIGH between bits, between bytes and between
+transactions.
+
+The emulator is unaffected, by luck rather than design: after `jmp pin` sees chip
+select asserted the program does `wait 0 pin 1`, which waits for SCK to fall. From
+an idle-high line that is the first falling edge of the first bit, which is
+exactly the right place to start. Had the program assumed idle-low and waited for a
+rising edge instead, it would have started half a bit late on every transaction.
+
+Worth recording because the mistake was invisible: the code was right, the mental
+model was wrong, and nothing failed to reveal it.
+
+## R16: A failure that is not ours — Xosera and the MC68901 (2026-09-24)
+
+With the Xosera graphics card refitted, rosco stopped initialising the card:
+CMD0:302 across roughly three boots, `txns` of 2140/20 repeated — `send_idle()`
+retrying its 20 CMD0s, five times per boot.
+
+Evidence that the SPI side is healthy:
+
+- command frames arrive byte-perfect: `40.00.00.00.00.95`
+- we transmit `01` (R1 idle) in reply, confirmed in the transmit log
+- `GET /pins` with the bus idle: `cs:1 sck:1 mosi:1 miso:1 miso_contended:false`
+- the contention check parks MISO high and reads it back high, so nothing on the
+  host side is driving that line — a corrupted MFP direction register making MISO
+  an output is ruled out
+- that also clears the 330R series resistor added at the same time: it drives high
+  fine at DC, and 330R into even 100pF is a 33ns time constant against ~1us bit
+  times
+
+Evidence that the host is unwell independently of SPI: rosco's own serial console
+output is corrupted with Xosera fitted, dropping characters mid-banner, which it
+did not do before.
+
+The UART and the GPIO data register holding MISO are both on the MC68901. If its
+register accesses are unreliable with Xosera present, reads of GPDR return garbage
+— precisely "never sees a clean 0x01" — and UART writes are damaged too. One
+cause, both symptoms, neither on the SPI wire.
+
+Recorded because it is the first failure in this feature that instrumentation
+exonerated rather than convicted us. The useful discriminator, suggested to the
+other agent: with Xosera fitted, is the console clean when the SD card is not
+touched at all? If so the SD path is a bystander.
+
+Added `GET /pins` for this: instantaneous pad levels plus the MISO contention
+check, which only runs while chip select is released because it injects an
+instruction into the state machine.

@@ -138,6 +138,23 @@ void sd_slave_poll(sd_slave_t *s);
  * host holding CS low through a divider would block image swaps forever. */
 bool sd_slave_bus_busy(const sd_slave_t *s);
 
+/*
+ * Instantaneous pin levels, plus a MISO contention check.
+ *
+ * Reads the pads directly, so it sees what is actually on the wire rather than
+ * what we intended to drive. The contention check parks MISO high and reads it
+ * back: with a series resistor in line, a host that is wrongly DRIVING that pin
+ * (e.g. its GPIO direction register corrupted, so what should be an input is an
+ * output) shows up as a pin we cannot pull high. That is otherwise invisible from
+ * this side and looks exactly like the host ignoring our replies.
+ *
+ * Only performs the check while chip select is released, since it injects an
+ * instruction into the state machine and must not disturb a live transaction.
+ * Returns false if it declined for that reason.
+ */
+bool sd_slave_read_pins(sd_slave_t *s, bool *cs, bool *sck, bool *mosi,
+                        bool *miso, bool *miso_contended);
+
 /* Run the emulator's deferred work. Call right after sd_slave_poll(), never
  * before: the ordering is the point — see block_pending in sd_emu.h. */
 void sd_slave_service(sd_slave_t *s);
