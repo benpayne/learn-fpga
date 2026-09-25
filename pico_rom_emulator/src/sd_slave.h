@@ -14,6 +14,9 @@
 #include "hardware/pio.h"
 #include "sd_emu.h"
 
+/* Room for the largest response: R1 + token + 512 + 2 CRC = 515, rounded up. */
+#define SD_SLAVE_DMA_WORDS 544
+
 /*
  * Default pins. These are the GP16-21 block that 001 used for the FPGA SPI
  * link and the READY/RESET handshake, all free now that the FPGA side is gone.
@@ -84,6 +87,24 @@ typedef struct {
     uint32_t  stat_transactions;
     uint32_t  stat_rx_bytes;
     uint32_t  stat_tx_bytes;
+    /*
+     * The outgoing response is clocked out by DMA, not by the CPU.
+     *
+     * Feeding the 4-deep TX FIFO byte by byte meant a 512-byte payload needed
+     * core1 to be scheduled continuously for ~514 byte-times. Every stall found
+     * so far — a printf, a receive-FIFO block, an SD read — truncated or
+     * corrupted a payload, and the host checks no CRC, so a late byte is
+     * accepted as data. DMA removes the CPU from the payload entirely: the
+     * response is assembled in full, converted once, and handed to hardware.
+     *
+     * Each byte occupies a whole word because the PIO shifts out of the OSR's
+     * most significant byte.
+     */
+    int       dma_chan;
+    uint32_t  dma_buf[SD_SLAVE_DMA_WORDS];
+    uint32_t  stat_dma_sends;
+    uint32_t  stat_dma_aborts;
+
     uint32_t  stat_sck_stuck_high;  /* gave up waiting for SCK low on CS assert */
 
     /* The first bytes we hand to the PIO after a CS assert, in order. Receive

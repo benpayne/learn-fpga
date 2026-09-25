@@ -126,34 +126,6 @@ static void build_csd(const sd_emu_t *e, uint8_t csd[16]) {
     csd[15] = 0x01;                        /* CRC7 << 1 | 1; rosco ignores it */
 }
 
-/*
- * CID — card identification, 16 bytes, returned by CMD10 the same way CMD9
- * returns the CSD: R1, then a 0xFE token, then the register, then two CRC bytes.
- *
- * Every field here is cosmetic. Nothing in rosco's driver interprets the CID;
- * it only needs the transfer to complete. Real values are used anyway so a
- * capture looks like a plausible card rather than a block of zeroes.
- */
-static void build_cid(uint8_t cid[16]) {
-    memset(cid, 0, 16);
-    cid[0]  = 0x02;                 /* MID: arbitrary manufacturer          */
-    cid[1]  = 'R';                  /* OID                                   */
-    cid[2]  = 'P';
-    cid[3]  = 'P';                  /* PNM: "PICOE" (Pico Emulator)          */
-    cid[4]  = 'I';
-    cid[5]  = 'C';
-    cid[6]  = 'O';
-    cid[7]  = 'E';
-    cid[8]  = 0x10;                 /* PRV 1.0                               */
-    cid[9]  = 0x00;                 /* PSN                                   */
-    cid[10] = 0x06;
-    cid[11] = 0x00;
-    cid[12] = 0x06;
-    cid[13] = 0x01;                 /* MDT: reserved nibble + year high      */
-    cid[14] = 0x69;                 /*      year/month                       */
-    cid[15] = 0x01;                 /* CRC7 << 1 | 1; rosco ignores it       */
-}
-
 /* --------------------------------------------------------------- commands */
 
 static void respond_r1(sd_emu_t *e, uint8_t r1) {
@@ -305,22 +277,17 @@ static void execute_command(sd_emu_t *e) {
                          (uint8_t)(arg & 0xFF));         /* check pattern    */
         break;
 
-    case 10:  /* SEND_CID.
-               * Measured on rosco hardware: after BBSD_initialize() completes
-               * through CMD59, rosco asks for the CID four times. Without a
-               * reply it gives up and never issues a CMD17, so no block was
-               * ever read. This was the actual reason the card "did not work"
-               * once the wire was clean. */
-        {
-            uint8_t cid[16];
-            build_cid(cid);
-            respond_r1(e, current_r1(e));
-            txq_push(e, SD_TOKEN_BLOCK_START);
-            txq_push_n(e, cid, 16);
-            txq_push(e, 0xFF);   /* CRC */
-            txq_push(e, 0xFF);
-        }
-        break;
+    /*
+     * CMD10 (SEND_CID) is deliberately NOT implemented.
+     *
+     * It was added earlier on a wrong conclusion that rosco wanted the CID; it
+     * appears nowhere in bbsd.c. Leaving it in is worse than useless, because a
+     * MISFRAMED CMD17 decodes as CMD10, and answering it returns R1 = 0 then
+     * 0xFE then 16 CID bytes — which the host accepts as a data sector. It does
+     * not check the CRC, so that is silent corruption of whatever it is loading.
+     * An unimplemented command gets no reply, the host times out, and the read
+     * fails loudly instead.
+     */
 
     case 9:   /* SEND_CSD */
         {
@@ -444,6 +411,18 @@ void sd_emu_cs_deassert(sd_emu_t *e) {
 }
 
 void sd_emu_rx_byte(sd_emu_t *e, uint8_t b) {
+    /*
+     * Ignore the receive line entirely while a response is still going out.
+     *
+     * The host is clocking to READ during a payload and never sends a command
+     * there, so anything that looks like one is a misframe. Acting on it would
+     * splice a reply into the middle of the data the host is reading, and since
+     * the host checks no CRC it would accept the result as a valid sector.
+     */
+    if (sd_emu_tx_pending(e) || e->block_pending) {
+        return;
+    }
+
     if (e->cmd_len == 0) {
         /* Not in a command yet. A command byte always has bits 7:6 == 01;
          * a host that is merely clocking to read leaves MOSI static at 0x00 or

@@ -22,6 +22,7 @@
 
 #include "pico/stdlib.h"     /* get_absolute_time / to_ms_since_boot */
 #include "hardware/gpio.h"
+#include "hardware/dma.h"
 #include "sd_slave.pio.h"
 
 /* How long CS may sit low with no clock edges before we conclude the host is
@@ -68,6 +69,13 @@ static void bus_release(sd_slave_t *s) {
      * second device is ever fitted to J4, release MISO to high-Z while CS1 is
      * low instead of unconditionally holding it.
      */
+    /* Stop any outgoing transfer before the FIFOs are cleared, or the channel
+     * keeps writing into a machine that is no longer running. */
+    if (s->dma_chan >= 0 && dma_channel_is_busy((uint)s->dma_chan)) {
+        dma_channel_abort((uint)s->dma_chan);
+        s->stat_dma_aborts++;
+    }
+
     pio_sm_set_enabled(s->pio, s->sm, false);
     pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));   /* park high */
     miso_drive(s, true);
@@ -137,12 +145,21 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     s->pin_miso = SD_SLAVE_PIN_MISO;
     s->pin_cs   = SD_SLAVE_PIN_CS;
     s->cs_active   = false;
+    s->dma_chan    = -1;
     s->miso_driven = false;
     s->host_absent = false;
     s->last_activity_ms = 0;
     s->stat_transactions = 0;
     s->stat_rx_bytes = 0;
     s->stat_tx_bytes = 0;
+
+    s->dma_chan = dma_claim_unused_channel(false);
+    if (s->dma_chan < 0) {
+        printf("[WIRE] no DMA channel free; responses will be CPU-fed and a "
+               "stall can truncate a payload\n");
+    }
+    s->stat_dma_sends = 0;
+    s->stat_dma_aborts = 0;
 
     s->offset = pio_add_program(pio, &sd_slave_program);
     sd_slave_program_init(pio, s->sm, s->offset,
@@ -221,16 +238,47 @@ void sd_slave_poll(sd_slave_t *s) {
         sd_emu_rx_byte(s->emu, b);
     }
 
-    /* Top up the outgoing FIFO. out_shiftdir is left and the program shifts
-     * one bit at a time from the top of a 32-bit OSR, so the byte has to sit
-     * in the most significant byte. */
-    while (sd_emu_tx_pending(s->emu) && !pio_sm_is_tx_fifo_full(s->pio, s->sm)) {
-        uint8_t b = sd_emu_tx_pop(s->emu);
-        if (s->tx_log_count < SD_SLAVE_TX_LOG) {
-            s->tx_log[s->tx_log_count++] = b;
+    /*
+     * Hand the whole queued response to DMA in one go.
+     *
+     * Only while a previous transfer has finished, so a response is never
+     * spliced into one already in flight. Each byte becomes a word because the
+     * program shifts MISO out of the OSR's most significant byte.
+     */
+    if (sd_emu_tx_pending(s->emu) &&
+        (s->dma_chan < 0 || !dma_channel_is_busy((uint)s->dma_chan))) {
+
+        uint32_t n = 0;
+        while (sd_emu_tx_pending(s->emu) && n < SD_SLAVE_DMA_WORDS) {
+            uint8_t b = sd_emu_tx_pop(s->emu);
+            if (s->tx_log_count < SD_SLAVE_TX_LOG) {
+                s->tx_log[s->tx_log_count++] = b;
+            }
+            s->dma_buf[n++] = ((uint32_t)b) << 24;
         }
-        pio_sm_put(s->pio, s->sm, ((uint32_t)b) << 24);
-        s->stat_tx_bytes++;
+
+        if (s->dma_chan >= 0) {
+            dma_channel_config c = dma_channel_get_default_config((uint)s->dma_chan);
+            channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
+            channel_config_set_read_increment(&c, true);
+            channel_config_set_write_increment(&c, false);
+            /* Paced by the state machine's TX FIFO, so the data goes out at the
+             * host's clock rate and never overruns. */
+            channel_config_set_dreq(&c, pio_get_dreq(s->pio, s->sm, true));
+            dma_channel_configure((uint)s->dma_chan, &c,
+                                  &s->pio->txf[s->sm], s->dma_buf, n, true);
+            s->stat_dma_sends++;
+        } else {
+            /* No channel: fall back to feeding the FIFO, which is what used to
+             * happen always and is vulnerable to a stall. */
+            for (uint32_t i = 0; i < n; i++) {
+                while (pio_sm_is_tx_fifo_full(s->pio, s->sm)) {
+                    tight_loop_contents();
+                }
+                pio_sm_put(s->pio, s->sm, s->dma_buf[i]);
+            }
+        }
+        s->stat_tx_bytes += n;
     }
 }
 

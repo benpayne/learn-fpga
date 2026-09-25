@@ -59,6 +59,7 @@ target_link_libraries(pico_rom_emulator
     hardware_uart
     hardware_gpio
     hardware_pio
+    hardware_dma
     FatFs_SPI
 )
 
