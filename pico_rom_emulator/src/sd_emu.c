@@ -179,6 +179,24 @@ static uint8_t current_r1(const sd_emu_t *e) {
  * is already on record as having put a 7936-byte buffer there. */
 static uint8_t block_buf[512];
 
+/*
+ * Assemble the ENTIRE CMD17 response — R1, data token, 512 bytes, 2 CRC — in a
+ * single pass, after the backing-store read has completed.
+ *
+ * Sending the R1 early and the token later looks reasonable and is not: it
+ * leaves a window, the length of the read, in which the token is the first real
+ * byte the host can see. The host polls for R1 with `while (result & 0x80)`, and
+ * 0xFE has bit 7 SET, so it discards the token as "still busy", takes the first
+ * DATA byte as the R1 instead, and then aborts because the byte after that is
+ * neither 0xFF nor 0xFE. Block 0 is an MBR beginning with zeroes, so that reads
+ * as 0x00 and the transfer dies after 14 bytes.
+ *
+ * That failure is timing-dependent — the same block read succeeded on one run
+ * and failed on the next — which is exactly why the fix is to make the ordering
+ * impossible to get wrong rather than fast enough to usually work. While the
+ * read is in progress the queue is empty, so the host sees 0xFF, and it allows
+ * 400 such bytes before giving up against our ~1ms read.
+ */
 static void serve_block(sd_emu_t *e, uint32_t block) {
     /* Record the request whether or not it succeeds. */
     e->lba_log[e->lba_log_next % SD_EMU_LBA_LOG] = block;
@@ -205,19 +223,23 @@ static void serve_block(sd_emu_t *e, uint32_t block) {
     }
 
     if (block >= e->num_blocks || e->read_block == NULL) {
-        /* Data error token: bit 0 = error. rosco's wait_for_block_start() sees
-         * a non-0xFF byte that is not 0xFE and gives up cleanly. */
+        /* R1 first, then a data error token: bit 0 = error. The host's
+         * wait_for_block_start() sees a non-0xFF byte that is not 0xFE and
+         * gives up cleanly. */
         e->stat_read_errors++;
+        txq_push(e, current_r1(e));
         txq_push(e, 0x09);
         return;
     }
 
     if (!e->read_block(block, block_buf, e->read_ctx)) {
         e->stat_read_errors++;
+        txq_push(e, current_r1(e));
         txq_push(e, 0x09);
         return;
     }
 
+    txq_push(e, current_r1(e));          /* R1 and token are now inseparable */
     txq_push(e, SD_TOKEN_BLOCK_START);
     txq_push_n(e, block_buf, 512);
     txq_push(e, 0xFF);   /* CRC16 high — rosco reads and discards both */
@@ -316,10 +338,10 @@ static void execute_command(sd_emu_t *e) {
                * and needs no scaling — rosco's BBSD_read_block() already
                * passes the raw block number for BBSD_CARD_TYPE_SDHC.
                *
-               * R1 now, data later: see block_pending in the header. Nothing
-               * but 0xFF may reach the host between the R1 and the 0xFE token,
-               * and that is guaranteed by the token not existing yet. */
-        respond_r1(e, current_r1(e));
+               * Queue NOTHING here — not even the R1. The whole response is
+               * assembled in one go once the data is in hand; see
+               * serve_block() and block_pending in the header for why the
+               * ordering has to be structural rather than timed. */
         e->pending_block = arg;
         e->block_pending = true;
         break;
