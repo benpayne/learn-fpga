@@ -353,3 +353,71 @@ corrections *checkable*, which is a different and lesser thing than finding them
   switching part is outstanding.
 - **Next test:** running a program from the menu, which exercises reads through
   rosco's SD *library* rather than the firmware loader.
+
+## R14: Complete — programs run from the menu too (2026-09-24)
+
+ehbasic.bin loads and runs from rosco's SD card menu. Counters for a session
+covering a kernel boot, the menu, and several program loads:
+
+    cmds: 354   blocks: 312   unknown: 0   badend: 0   rderr: 0
+    hist: CMD0:7 CMD8:7 CMD55:7 CMD41:7 CMD58:7 CMD59:7 CMD17:312
+    txns: 532/1 x8   (every transaction complete)
+    lbas: 4029..4052 (sequential data-region reads)
+
+Both host code paths now work: the firmware loader in stage2, and rosco's SD
+library that user programs use. The library path was the harder one, because a
+user program's timing is far less regular than the loader's tight clocking loop.
+
+### The last bug: alignment had to leave the CPU entirely
+
+Running a program failed with "*** Read error at offset 1024" while booting
+worked, and the counters named it: CMD10:20 out of 327 commands. Those are
+misframes — the one-bit-early shift that reads 0x40 as 0x4A — each one a failed
+read, against a host with no retry.
+
+The cause was that the state machine was stopped and restarted by the CPU on each
+CS edge. The SCK-low guard prevents starting mid-BIT but not mid-BYTE: begin three
+bits into the host's first byte and every boundary is three bits out for the whole
+transaction, replies included. The loader clocks predictably so the CPU was
+usually fast enough; a user program has interrupts and other work, so it was not.
+
+**Two failed attempts before the right one, both worth recording.** Moving CS to a
+GPIO interrupt hung the board twice, needing a physical BOOTSEL replug each time:
+
+- `gpio_set_irq_enabled_with_callback()` installs a BANK-WIDE callback and the
+  cyw43 driver uses GPIO interrupts too. They collide, and the handler can run on
+  core0 inside the network stack while core1 is in the same code — which a
+  single-core flag guard cannot protect against.
+- The handler also inherited `bus_acquire()`'s ~0.8ms spin waiting for SCK low.
+  In interrupt context that starves the SD card's own DMA completion interrupt,
+  which appeared instantly as "Notification wait timed out in spi_transfer".
+
+After the first hang I patched the spin and shipped again without reconsidering
+the approach. That was the error: a hang is evidence the approach is wrong, not a
+bug to patch.
+
+The fix is to let the state machine wait on CS itself:
+
+    restart:
+        jmp pin, restart    ; spin while CS is high
+        wait 0 pin 1        ; begin only once SCK is low
+        ... 8 bits ...
+        push noblock
+        jmp pin, restart    ; re-check at every byte boundary
+
+One instruction of latency, about 8ns, and the CPU is out of the path by
+construction. The machine now runs continuously rather than being stopped and
+started per transaction; the CPU only keeps bookkeeping in step, which no longer
+has to be timely because alignment does not depend on it.
+
+### Residual, documented rather than hidden
+
+If CS is released while the program is blocked in `wait 1 pin 1` mid-byte, it
+stays blocked until the next transaction's first clock and finishes the stale byte
+with new bits. In practice the host completes whole bytes before releasing CS, so
+the program sits at a byte boundary where `jmp pin` catches it. An aborted
+mid-byte transaction would misalign once and self-correct at the next
+`reset_card()`, which clocks with CS high.
+
+Still outstanding: the reset transistor is unwired, so `POST /rosco/reset` pulses
+nothing and every test needs a human. That is the main remaining drag.
