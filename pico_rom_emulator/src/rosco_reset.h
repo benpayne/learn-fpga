@@ -12,11 +12,30 @@
  * output driving LOW, and is returned to a high-impedance input the rest of the
  * time.
  *
- * Even so, the Pico should not be wired straight to the reset node. Use an
- * N-channel MOSFET or NPN transistor as the switch, so only its drain/collector
- * is exposed to 5V and the Pico pin never is. See the wiring note in the
- * project docs.
+ * Even so, the Pico should not be wired straight to the reset node. Something
+ * external does the switching, so only its drain/collector is exposed to 5V and
+ * the Pico pin never is. Two arrangements, selected by ROSCO_RESET_ACTIVE_LOW:
+ *
+ *  ACTIVE LOW (default) — a BSS138-style bidirectional level-shifter channel.
+ *    Pico -> low side (A), high side (B) -> the reset node. The channel is
+ *    already an open-drain translator: driving A low turns the MOSFET on and
+ *    pulls B low; leaving A high-Z lets the module's 10k pull-up hold the gate
+ *    off. Fail-safe, because an unpowered Pico means VCCA = 0, gate off,
+ *    reset released.
+ *
+ *  ACTIVE HIGH — a bare N-MOSFET or NPN with its gate/base on the Pico pin,
+ *    drain/collector on the reset node, source/emitter to ground. Needs a
+ *    gate-to-source pulldown so an unpowered Pico cannot hold reset asserted.
+ *
+ * Getting this backwards holds the host in permanent reset, which looks exactly
+ * like a dead board, so the polarity is explicit rather than assumed.
  */
+
+/* 1 = drive the pin LOW to assert (level-shifter channel, the default).
+ * 0 = drive the pin HIGH to assert (bare transistor with an active-high gate). */
+#ifndef ROSCO_RESET_ACTIVE_LOW
+#define ROSCO_RESET_ACTIVE_LOW 1
+#endif
 
 #ifndef ROSCO_RESET_H
 #define ROSCO_RESET_H
