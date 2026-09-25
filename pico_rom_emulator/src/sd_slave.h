@@ -85,6 +85,14 @@ typedef struct {
     uint32_t  stat_rx_bytes;
     uint32_t  stat_tx_bytes;
     uint32_t  stat_sck_stuck_high;  /* gave up waiting for SCK low on CS assert */
+
+    /* The first bytes we hand to the PIO after a CS assert, in order. Receive
+     * logging shows what the host sent; this shows what it should have read
+     * back, which is the other half needed to explain a host that accepts our
+     * R1 and then rejects the next byte. */
+#define SD_SLAVE_TX_LOG 24
+    uint8_t   tx_log[SD_SLAVE_TX_LOG];
+    uint8_t   tx_log_count;
 } sd_slave_t;
 
 /*

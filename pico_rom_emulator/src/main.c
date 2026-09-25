@@ -92,6 +92,14 @@ void rosco_sd_get_wire_stats2(uint32_t *bad_endbit, uint32_t *read_errors,
     if (byte_addressed)  *byte_addressed  = emu.stat_byte_addressed;
 }
 
+/* Bytes we handed the PIO during the current/last transaction. */
+void rosco_sd_get_tx_log(char *dst, int cap) {
+    int p = 0; dst[0] = '\0';
+    for (int i = 0; i < slave.tx_log_count && p < cap - 4; i++) {
+        p += snprintf(dst + p, cap - p, "%s%02x", p ? "." : "", slave.tx_log[i]);
+    }
+}
+
 /* Block numbers the host requested, oldest first. */
 /* Zero every counter, then reset rosco — so a capture covers exactly one boot
  * of the host and nothing from before it. */

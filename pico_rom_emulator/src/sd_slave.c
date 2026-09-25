@@ -168,6 +168,7 @@ void sd_slave_poll(sd_slave_t *s) {
             bus_acquire(s);
             sd_emu_cs_assert(s->emu);
             s->stat_transactions++;
+            s->tx_log_count   = 0;
             s->txn_rx_start   = s->stat_rx_bytes;
             s->txn_cmds_start = s->emu->stat_commands;
         } else {
@@ -225,6 +226,9 @@ void sd_slave_poll(sd_slave_t *s) {
      * in the most significant byte. */
     while (sd_emu_tx_pending(s->emu) && !pio_sm_is_tx_fifo_full(s->pio, s->sm)) {
         uint8_t b = sd_emu_tx_pop(s->emu);
+        if (s->tx_log_count < SD_SLAVE_TX_LOG) {
+            s->tx_log[s->tx_log_count++] = b;
+        }
         pio_sm_put(s->pio, s->sm, ((uint32_t)b) << 24);
         s->stat_tx_bytes++;
     }
