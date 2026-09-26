@@ -94,7 +94,20 @@
 void rosco_reset_init(void);
 
 /*
+ * Raw level on the pin, with no pulls and no probing — a pure read that cannot
+ * disturb anything. High is the idle state (the module's 10k holds it there);
+ * low means we are asserting reset, or something else is holding it.
+ */
+bool rosco_reset_pin_level(void);
+
+/*
  * Is the level-shifter channel actually attached?
+ *
+ * PERTURBS THE LINE. It engages the internal pull-down for 200us, which shifts
+ * the level-shifter's low side, so it must NOT be called from routine polling.
+ * It was wired into /status, which this session polls every few seconds, and
+ * rosco ended up held in reset until the user unplugged the wire. A check on a
+ * reset line has to be on request only — see R22.
  *
  * The module's 10k pull-up to 3.3V on LV1 beats the RP2040's ~50k internal
  * pull-down, so the pin still reads high with the pull-down engaged. An

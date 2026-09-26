@@ -28,9 +28,16 @@ void rosco_reset_init(void) {
     gpio_set_drive_strength(ROSCO_RESET_PIN, GPIO_DRIVE_STRENGTH_12MA);
     release();
     printf("[RRST] rosco reset on GP%d, assert = %s, idle = high-Z, "
-           "shifter %s\n",
+           "level %s, shifter %s\n",
            ROSCO_RESET_PIN, ROSCO_RESET_ACTIVE_LOW ? "LOW" : "HIGH",
+           rosco_reset_pin_level() ? "high" : "LOW",
            rosco_reset_wired() ? "detected" : "NOT DETECTED");
+}
+
+bool rosco_reset_pin_level(void) {
+    /* The pin already idles as an input with pulls disabled, so this is a read
+     * and nothing more. */
+    return gpio_get(ROSCO_RESET_PIN);
 }
 
 bool rosco_reset_wired(void) {

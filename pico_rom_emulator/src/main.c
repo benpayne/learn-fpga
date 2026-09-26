@@ -292,6 +292,12 @@ void rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl, uint32_t *midbyte) {
     if (midbyte) *midbyte = slave.stat_midbyte_deasserts;
 }
 
+/* Safe on any schedule: a plain pad read. */
+bool rosco_sd_reset_level(void) {
+    return rosco_reset_pin_level();
+}
+
+/* Perturbs the line — on request only, never from routine status. */
 bool rosco_sd_reset_wired(void) {
     return rosco_reset_wired();
 }

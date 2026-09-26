@@ -32,6 +32,7 @@ extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
                                    bool *contended);
 extern bool     rosco_sd_probe_miso(bool *pu, bool *pd);
 extern bool     rosco_sd_measure_rise(uint32_t *m, uint32_t *r);
+extern bool     rosco_sd_reset_level(void);
 extern bool     rosco_sd_reset_wired(void);
 extern void     rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl,
                                        uint32_t *midbyte);
@@ -710,12 +711,14 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
                      "\"probed\":%s,\"miso_verdict\":\"%s\","
                      "\"miso_rise_ticks\":%lu,\"unconnected_ref_ticks\":%lu,"
                      "\"wire_verdict\":\"%s\","
-                     "\"cs_active\":%d,\"host_absent\":%d,\"miso_driven\":%d}",
+                     "\"cs_active\":%d,\"host_absent\":%d,\"miso_driven\":%d,"
+                     "\"reset_idle_high\":%d,\"reset_shifter\":%d}",
                      cs, sck, mosi, miso,
                      cont ? "true" : "false", tested ? "true" : "false",
                      pu, pd, probed ? "true" : "false", verdict,
                      (unsigned long)mt, (unsigned long)rt, wire,
-                     bs_cs, bs_abs, bs_drv);
+                     bs_cs, bs_abs, bs_drv,
+                     rosco_sd_reset_level(), rosco_sd_reset_wired());
             send_json(tpcb, conn, "200 OK", j);
         } else if (strcmp(conn->path, "/status") == 0) {
             handle_get_status(tpcb, conn);
@@ -851,7 +854,7 @@ static const char INDEX_HTML[] =
     "card('Uptime',j.uptime_s+' s');"
     "if(j.wd_reboots)card('Watchdog resets',j.wd_reboots+' (core '+j.wd_stalled_core+')');"
     "if(j.wifi_reconnects)card('WiFi reconnects',j.wifi_reconnects);"
-    "card('rosco reset line',j.reset_wired?'shifter detected':'not connected');"
+    "card('rosco reset line',j.reset_idle_high?'released (idle high)':'HELD LOW');"
     "}).catch(()=>{})}"
     "function files(){fetch('/image/files').then(r=>r.json()).then(j=>{"
     "var m=document.getElementById('imgmeta');"
@@ -1088,7 +1091,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"uptime_s\":%lu,"
              "\"wd_reboots\":%lu,\"wd_stalled_core\":%lu,"
              "\"wifi_reconnects\":%lu,"
-             "\"reset_wired\":%s,"
+             "\"reset_idle_high\":%s,"
              "\"pio\":{\"deassert_pc\":%u,\"deassert_txlvl\":%u,"
              "\"midbyte_deasserts\":%lu},"
              "\"wifi_rssi\":%d,"
@@ -1108,7 +1111,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)rosco_wd_reboots(),
              (unsigned long)rosco_wd_last_core(),
              (unsigned long)wifi_reconnects,
-             rosco_sd_reset_wired() ? "true" : "false",
+             rosco_sd_reset_level() ? "true" : "false",
              (unsigned)pio_pc, (unsigned)pio_txlvl,
              (unsigned long)pio_midbyte,
              rssi,

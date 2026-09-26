@@ -680,9 +680,21 @@ clocking.
 **The transmit log for that transaction was empty.** We handed the PIO nothing at all, so the
 byte rosco accepted as an R1 did not come from the emulator. It came from the state machine.
 
-**Measured, not deduced.** Recording the program counter at every CS release showed
-`midbyte_deasserts: 119 of 119` at **PC 8** — `wait 0 pin 1` inside the bit loop. rosco releases
-chip select part way through a byte on *every single transaction*. At that point a word has
+**Measured, not deduced — but read wrongly at first.** Recording the program counter at every CS
+release showed `midbyte_deasserts: 119 of 119` at **PC 8**, which is `wait 0 pin 1` inside the bit
+loop, and it was taken as proof that rosco releases chip select part way through a byte every
+time.
+
+**That reading is wrong.** PC 8 is also where the program sits *after* the eighth bit, and since
+rosco leaves SCK high between bytes (R15) that is the normal resting place at the end of a clean
+byte. 119 of 119 is the tell: it is counting every ordinary release, not 119 mid-byte cuts. The
+counter cannot distinguish the two, because the bit counter `y` is not readable from the CPU.
+
+So the mechanism below is unproven. The fix did take a load from 1 block to 116 on identical
+hardware and image, so something in it mattered — most plausibly the MISO re-park on every
+release, or `pio_sm_restart()` clearing the ISR, rather than the stale-OSR story. Left here
+because the fix is sound either way (nothing should carry across a transaction), but do not cite
+the OSR explanation as established. Credit to the rosco_m68k session for catching it. At that point a word has
 already been pulled into the OSR and is partly shifted out, and the program is stalled on a level
 wait that only the next transaction's clocks can satisfy. So the next transaction's first clocks
 finished shifting out **the tail of the previous block's data**.
@@ -712,3 +724,37 @@ telemetry `printf` blocking mid-payload, R1 arriving before the token, MISO's id
 a byte straddling two transactions. The host-side test harness models the wire faithfully and has
 no shift registers, no FIFOs and no notion of when chip select falls, so it cannot catch any of
 them. Byte *ordering and timing* are part of this contract, not an implementation detail.
+
+
+## R22 — the presence check held the host in reset (2026-09-26)
+
+R20 added `rosco_reset_wired()` because `POST /rosco/reset` had been answering `ok:true` while
+pulsing a pin wired to nothing. The check engages the RP2040's internal pull-down on the reset
+pin for 200us and reads the level back: the module's 10k pull-up to 3.3V beats the internal ~50k,
+so a high reading means the shifter is attached.
+
+It was then called from the `/status` handler, on every request — and this session polls `/status`
+every few seconds. **rosco was held in reset until the user disconnected the wire**, and booted
+the moment they did.
+
+The reset line is an RC timing node (R20): 100uF held at 5V through 2k2, feeding a 555. Repeatedly
+tugging its low side is not a passive observation, and a 200us perturbation of a node whose
+discharge time constant is 39ms is not obviously harmless. The precise arithmetic hardly matters —
+**a diagnostic must not touch a reset line on a schedule.**
+
+Split in two:
+
+- `rosco_reset_pin_level()` — a plain pad read, no pulls, cannot disturb anything. This is what
+  `/status` reports now, as `reset_idle_high`, and it is strictly more useful: it says whether the
+  line is actually released, which is the failure that happened.
+- `rosco_reset_wired()` — still available, still perturbs, now only from `/pins`, which is fetched
+  deliberately. Documented as perturbing in the header so it is not wired into a poll again.
+
+**This is the third time in this feature that an instrument broke what it measured**: telemetry
+`printf` truncating payloads mid-block, the `/pins` PIO probes racing core1 (R17), and now this.
+Each was added to make a silent failure visible, and each created a new one. The rule this feature
+keeps relearning: separate passive reads from active probes, report the passive one by default, and
+require a deliberate request for anything that drives a pin.
+
+Note also that R20's honesty fix and this bug are the same change. Making the endpoint stop lying
+was right; calling the new check from a polling path was not.
