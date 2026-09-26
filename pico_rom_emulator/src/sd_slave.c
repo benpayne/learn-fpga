@@ -41,7 +41,9 @@ static void miso_drive(sd_slave_t *s, bool drive) {
 }
 
 /*
- * Chip select is handled by a GPIO interrupt, not by polling.
+ * Historical note: chip select was moved from polling to a GPIO interrupt and
+ * then into the PIO program itself, which is where it lives now (`jmp pin` in
+ * sd_slave.pio). The reason polling was not good enough is worth keeping:
  *
  * Polling meant the state machine could be restarted several bit-times after CS
  * fell. The SCK-low guard stops us starting mid-BIT, but not mid-BYTE: begin at
@@ -76,106 +78,6 @@ static void miso_drive(sd_slave_t *s, bool drive) {
  */
 static volatile bool cs_busy = false;
 
-static void bus_release(sd_slave_t *s) {
-    /*
-     * MISO stays an OUTPUT, parked high, even with CS deasserted.
-     *
-     * It used to be released to high-Z here and only turned around in
-     * bus_acquire(), after the poll loop noticed CS fall and five register
-     * writes completed. Rosco asserts CS and starts clocking 2-5us later, and
-     * core1 can be late by more than that — the SD card's DMA completion IRQ
-     * runs on this core. Being late means the host's first sampled byte is not
-     * 0xFF.
-     *
-     * That is fatal rather than untidy, because raw_sd_command_force() gates
-     * every command except CMD0 (which passes force=true) behind
-     * wait_for_card(), needing one byte reading EXACTLY 0xFF out of 100 tries.
-     * Miss the turnaround and no command is ever clocked out: observed as
-     * initialisation completing through CMD59 and then no CMD17, ever.
-     *
-     * Holding the pin high means 0xFF is on the wire from the moment CS
-     * deasserts, through the CS-high gap, into the next assert — so a late
-     * state-machine restart costs at most some mid-transaction bytes rather
-     * than the whole command.
-     *
-     * Trade-off: a real card releases MISO when deselected, so this would
-     * contend with a second device on CS1 sharing the line. Confirmed safe by
-     * reading rosco's firmware: stage1 and stage2 never call
-     * BBSPI_assert_cs1/deassert_cs1, and BBSPI_initialize only configures the
-     * CS1 pin as an output (bbspi.c:29) without driving it. CS1 is reachable
-     * only by a user program calling the SPI trap (TRAP #13, fn 6-14). If a
-     * second device is ever fitted to J4, release MISO to high-Z while CS1 is
-     * low instead of unconditionally holding it.
-     */
-    /* Stop any outgoing transfer before the FIFOs are cleared, or the channel
-     * keeps writing into a machine that is no longer running. */
-    if (s->dma_chan >= 0 && dma_channel_is_busy((uint)s->dma_chan)) {
-        dma_channel_abort((uint)s->dma_chan);
-        s->stat_dma_aborts++;
-    }
-
-    pio_sm_set_enabled(s->pio, s->sm, false);
-    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));   /* park high */
-    miso_drive(s, true);
-    pio_sm_clear_fifos(s->pio, s->sm);
-}
-
-static void bus_acquire(sd_slave_t *s) {
-    pio_sm_set_enabled(s->pio, s->sm, false);
-    pio_sm_clear_fifos(s->pio, s->sm);
-    pio_sm_restart(s->pio, s->sm);            /* clears ISR/OSR and bit counters */
-    pio_sm_clkdiv_restart(s->pio, s->sm);
-    pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
-
-    /* MISO is already an output parked high (bus_release keeps it that way), so
-     * there is no turnaround on this path and nothing to race. Re-park it
-     * anyway: restart left the output register holding the last bit shifted
-     * out, and the host may clock before the program's first OUT. */
-    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
-    miso_drive(s, true);
-
-    /*
-     * Do not enable the state machine while SCK is high.
-     *
-     * The program's per-bit wait is `wait 1 pin 1` — a LEVEL wait, not an edge
-     * wait. Starting with SCK already high satisfies it immediately and samples
-     * a phantom bit, putting every byte boundary one bit early for the rest of
-     * the transaction. The host then sends 40 00 00 00 00 95 and we frame
-     * 4A FF FF FF FF FF: 0x4A is the trailing 0 of an argument byte followed by
-     * the top seven bits of the 0x95 CRC. It decodes as a valid-looking CMD10,
-     * our reply is shifted by a bit too, so the host never reads the 0x01 it
-     * needs and initialisation fails 100 attempts running.
-     *
-     * The window exists because CS is polled and this core also services the
-     * SD card's DMA completion interrupt, so the restart can land mid-clock.
-     * Waiting for SCK low costs at most one half clock period and guarantees
-     * the first `wait 1` catches a real rising edge.
-     *
-     * Bounded: if SCK is stuck high there is nothing to synchronise to, and
-     * spinning forever here would take the emulator down.
-     */
-    /*
-     * Bounded tightly, because this now runs in the chip-select INTERRUPT.
-     *
-     * The bound was 100000 iterations, roughly 0.8ms. That was tolerable in the
-     * polling loop and is not in an interrupt handler: it blocks the SD card's
-     * own DMA completion interrupt on this core, which showed up immediately as
-     * "Notification wait timed out in spi_transfer" during the directory parse.
-     *
-     * Half a clock period is all that is needed — the host's bit time is around
-     * a microsecond — so 2000 iterations (~16us) is generous and still short
-     * enough not to disturb anything else.
-     */
-    uint32_t guard = 0;
-    while (gpio_get(s->pin_sck) && ++guard < 2000u) {
-        tight_loop_contents();
-    }
-    if (guard >= 2000u) {
-        s->stat_sck_stuck_high++;
-    }
-
-    pio_sm_set_enabled(s->pio, s->sm, true);
-}
 
 bool sd_slave_bus_busy(const sd_slave_t *s) {
     return s->cs_active && !s->host_absent;
@@ -222,8 +124,30 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     gpio_set_dir(s->pin_cs, GPIO_IN);
     gpio_pull_up(s->pin_cs);
 
-    /* MISO driven high, and the state machine left RUNNING: it parks itself on
-     * `jmp pin` until CS is asserted. */
+    /*
+     * MISO must be an OUTPUT PARKED HIGH before the first clock arrives, and it
+     * stays that way — including while CS is deasserted.
+     *
+     * Setting the pin direction is not enough. The pad's level comes from the
+     * PIO's output register, which is zero until the program's first OUT, so
+     * turning the pin around on its own drives MISO LOW and leaves it there
+     * until the host clocks a byte out of us.
+     *
+     * That is fatal rather than untidy. raw_sd_command_force() gates every
+     * command except CMD0 behind wait_for_card(), which needs one byte reading
+     * EXACTLY 0xFF within 100 tries. A host that boots while MISO sits low
+     * never gets it, and no command is ever clocked: seen as CMD0 retried 100
+     * times with nothing after it. It was measured directly as `"miso": 0` in
+     * /pins while the emulator was otherwise healthy and idle.
+     *
+     * Holding it high means 0xFF is on the wire from power-up, through every
+     * CS-high gap, into the next assert, so the host always has something valid
+     * to poll.
+     *
+     * Parked with the machine stopped. pio_sm_exec() on a RUNNING machine that
+     * is stalled on a blocking instruction discards that instruction, which
+     * would corrupt a transaction in flight; here nothing is in flight yet.
+     */
     /* Strongest drive on MISO. It is the only line we source, it passes through
      * a series resistor, and the far end is a host input at the end of a
      * breadboard wire. The default 4mA leaves little margin if anything
@@ -231,7 +155,11 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     gpio_set_drive_strength(s->pin_miso, GPIO_DRIVE_STRENGTH_12MA);
     gpio_set_slew_rate(s->pin_miso, GPIO_SLEW_RATE_FAST);
 
+    pio_sm_set_enabled(s->pio, s->sm, false);
+    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
     miso_drive(s, true);
+    pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
+    pio_sm_clear_fifos(s->pio, s->sm);
     pio_sm_set_enabled(s->pio, s->sm, true);
 
     /*

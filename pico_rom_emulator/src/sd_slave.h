@@ -105,7 +105,6 @@ typedef struct {
     uint32_t  stat_dma_sends;
     uint32_t  stat_dma_aborts;
 
-    uint32_t  stat_sck_stuck_high;  /* gave up waiting for SCK low on CS assert */
 
     /* The first bytes we hand to the PIO after a CS assert, in order. Receive
      * logging shows what the host sent; this shows what it should have read

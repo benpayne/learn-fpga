@@ -528,3 +528,47 @@ trials: 7779 ticks to charge MISO versus 2019 on an unconnected reference pin. T
 load are present, which clears the 330R series resistor and the connection end to end. The same
 read showed CS/SCK/MOSI all high, i.e. rosco powered and idle; an earlier read of 0/0/0 through
 the dividers had genuinely meant rosco was powered off.
+
+## R18 — MISO idled LOW from power-up, which is why CMD0 retried 100 times (2026-09-26)
+
+`sd_slave_init()` turned MISO into an output and never set its level. Pin direction and pin
+level are separate: the pad's level comes from the PIO's output register, which is zero until
+the program's first `OUT`. So from power-up until the host clocked a byte out of us, **MISO was
+driven low**.
+
+That is fatal, not untidy. `raw_sd_command_force()` gates every command except CMD0 behind
+`wait_for_card()`, which needs one byte reading exactly 0xFF within 100 tries. A host that
+starts polling while MISO sits low never gets it and never clocks a command. The signature is
+`CMD0` repeated 100 times with nothing after it, and transactions of ~100 bytes carrying zero
+commands — which is exactly what the counters showed, and what the rosco side independently
+computed from its own byte arithmetic ("rosco reads MISO low").
+
+Measured directly rather than inferred: `/pins` reported `"miso": 0` on an otherwise healthy,
+idle emulator. After the fix the same field reads 1.
+
+The fix parks the pin high with the state machine stopped, before enabling it:
+
+```c
+pio_sm_set_enabled(pio, sm, false);
+pio_sm_exec(pio, sm, pio_encode_set(pio_pins, 1));
+miso_drive(s, true);
+pio_sm_exec(pio, sm, pio_encode_jmp(s->offset));
+pio_sm_clear_fifos(pio, sm);
+pio_sm_set_enabled(pio, sm, true);
+```
+
+Stopped, because `pio_sm_exec()` on a running machine that is stalled on a blocking instruction
+**discards** that instruction — safe here, where nothing is in flight, and not safe on the
+host-return path in `sd_slave_poll()`, which is why that one only changes the direction.
+
+**Why this regressed.** The reasoning was already written down, in `bus_release()` — including
+the exact failure mode and the 0xFF-within-100-tries detail. But `bus_release()`/`bus_acquire()`
+became unreachable when chip select moved into the PIO program, and the live `sd_slave_init()`
+path never had the park. The knowledge survived; the code that applied it did not. Both dead
+functions are now deleted and their essential reasoning moved into `sd_slave_init()`, where it
+governs the code that actually runs.
+
+It worked before only by luck: once any byte is clocked with an empty TX FIFO the program
+shifts out 0xFF and MISO stays high afterwards, so a host that had already completed one
+transaction was unaffected. Every Pico reflash reintroduced it — which is why it looked like it
+came and went with unrelated changes such as fitting or pulling the Xosera card.

@@ -73,7 +73,7 @@ static inline void sd_slave_program_init(PIO pio, uint sm, uint offset,
     sm_config_set_in_pins(&c, mosi_pin);     /* IN base: MOSI, SCK at +1 */
     sm_config_set_out_pins(&c, miso_pin, 1); /* OUT base: MISO           */
     /* SET base is MISO too, purely so the transport can park the pin high
-     * before turning it around on CS assert (sd_slave.c, bus_acquire). The
+     * before the first clock arrives (sd_slave.c, sd_slave_init). The
      * program itself only ever uses SET on the Y register, which is a
      * different destination and does not collide. */
     sm_config_set_set_pins(&c, miso_pin, 1);
