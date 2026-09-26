@@ -426,8 +426,6 @@ static void core1_entry(void) {
 
     sd_emu_init(&emu, sd_image_read_block, NULL, sd_image_num_blocks());
 
-    rosco_reset_init();
-
     if (!sd_slave_init(&slave, pio0, &emu)) {
         printf("[CORE1] no PIO state machine available - cannot continue\n");
         while (true) {
@@ -534,6 +532,20 @@ static void core1_entry(void) {
 
 int main(void) {
     stdio_init_all();
+
+    /*
+     * Release rosco's reset line FIRST, before anything slow.
+     *
+     * This used to run on core1 after the SD card and the disk image were
+     * opened, which is several seconds in. Until then GP22 sat in the RP2040's
+     * pad reset state, which has the internal pull-down enabled — a pull-down on
+     * the pin that controls a reset line, for seconds, on every boot and every
+     * reflash. Whether a given level-shifter module conducts at that level is
+     * beside the point; the line has to be explicitly released before anything
+     * else happens. It also makes core0 the pin's only owner, which it already
+     * was for pulsing it.
+     */
+    rosco_reset_init();
 
     /* Was the last boot a watchdog reset, and if so, which core stalled?
      * Scratch survives a watchdog reboot but holds junk after power-on, so a
