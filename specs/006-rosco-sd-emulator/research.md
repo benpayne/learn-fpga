@@ -655,3 +655,16 @@ Pico crashed". The module's 10k pull-up to 3.3V on LV1 beats the RP2040's ~50k i
 pull-down, so engaging the pull-down and reading the pin distinguishes "shifter attached" from
 "nothing attached". `rosco_reset_pulse()` now refuses and returns false if nothing is there, the
 endpoint answers 503, and `/status` carries `reset_wired`.
+
+**Verified on hardware, first attempt (2026-09-26).** With the 470R fitted, `/status` reported
+`reset_wired: true` before anything was pulsed. `POST /rosco/reset` then produced, within one
+second, a complete SD initialisation followed by a block read:
+
+```
+CMD0:1  CMD8:1  CMD55:1  CMD41:1  CMD58:1  CMD59:1  CMD17:1
+txns 3   cmds 7   blocks 1   unknown 0   badend 0   rderr 0
+```
+
+A **single** CMD0 — against 6 on a manual reset earlier the same day and 100 when MISO was
+idling low (R18). The debug loop no longer needs a human at the button: zero the counters, reset
+the host, read the counters, all over HTTP.
