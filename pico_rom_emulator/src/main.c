@@ -286,10 +286,23 @@ bool rosco_sd_reset_host(uint32_t hold_ms) {
     return rosco_reset_pulse(hold_ms);
 }
 
+void rosco_sd_get_park_stats(uint32_t *retries, uint32_t *failed) {
+    if (retries) *retries = slave.stat_miso_park_retries;
+    if (failed)  *failed  = slave.stat_miso_park_failed;
+}
+
 void rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl, uint32_t *midbyte) {
     if (pc)      *pc      = slave.stat_deassert_pc;
     if (txlvl)   *txlvl   = slave.stat_deassert_txlvl;
     if (midbyte) *midbyte = slave.stat_midbyte_deasserts;
+}
+
+bool rosco_sd_reset_set_mode(bool assert_high, bool idle_drive) {
+    return rosco_reset_set_mode(assert_high, idle_drive);
+}
+
+void rosco_sd_reset_get_mode(bool *assert_high, bool *idle_drive) {
+    rosco_reset_get_mode(assert_high, idle_drive);
 }
 
 void rosco_sd_reset_pad_state(uint32_t *out) {

@@ -118,6 +118,20 @@ typedef struct {
      * but the counter stays: it says how often the host walks away mid-byte,
      * which is the condition that made it possible.
      */
+    /*
+     * Times the MISO park had to be retried, and times it failed outright.
+     *
+     * Parking was a single pio_sm_exec(SET PINS,1) whose effect was never
+     * checked, and MISO was measured LOW with the bus verifiably idle (cs high,
+     * cs_active false) — which is fatal, because wait_for_card needs 0xFF. An
+     * injected instruction is not guaranteed to take: the state machine may be
+     * stalled on a blocking instruction at that moment, in which case the write
+     * to SMx_INSTR is consumed by the stall rather than executed. So the park is
+     * now read back and retried, and both outcomes are counted.
+     */
+    uint32_t  stat_miso_park_retries;
+    uint32_t  stat_miso_park_failed;
+
     uint8_t   stat_deassert_pc;
     uint8_t   stat_deassert_txlvl;
     uint32_t  stat_midbyte_deasserts;

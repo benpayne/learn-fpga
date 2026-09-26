@@ -32,6 +32,27 @@
  * magnitude shorter than this. */
 #define HOST_IDLE_MS 1500
 
+/*
+ * Drive MISO high and CONFIRM it, because the obvious one-liner does not always
+ * work. See stat_miso_park_* in the header.
+ *
+ * Only call with chip select released: the SET is injected into the state
+ * machine, and doing that mid-transaction would displace whatever instruction it
+ * is executing.
+ */
+static void miso_park_high(sd_slave_t *s) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+        if (gpio_get(s->pin_miso)) {
+            if (attempt > 0) {
+                s->stat_miso_park_retries++;
+            }
+            return;
+        }
+    }
+    s->stat_miso_park_failed++;
+}
+
 static void miso_drive(sd_slave_t *s, bool drive) {
     if (s->miso_driven == drive) {
         return;
@@ -161,6 +182,7 @@ bool sd_slave_init(sd_slave_t *s, PIO pio, sd_emu_t *emu) {
     pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
     pio_sm_clear_fifos(s->pio, s->sm);
     pio_sm_set_enabled(s->pio, s->sm, true);
+    miso_park_high(s);   /* confirm it, now that the machine is running */
 
     /*
      * No GPIO interrupt here, deliberately.
@@ -248,8 +270,9 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
         pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
 
         /* MISO's level survives restart as whatever the last OUT left, so park
-         * it high again — the host's next wait_for_card() needs 0xFF. */
-        pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+         * it high again — the host's next wait_for_card() needs 0xFF. Verified,
+         * not assumed. */
+        miso_park_high(s);
 
         sd_emu_cs_deassert(s->emu);
     }
@@ -391,7 +414,7 @@ bool sd_slave_probe_miso(sd_slave_t *s, bool *pullup_reads, bool *pulldown_reads
     gpio_disable_pulls(s->pin_miso);
     gpio_set_function(s->pin_miso, GPIO_FUNC_PIO0);
     miso_drive(s, true);
-    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+    miso_park_high(s);
 
     if (pullup_reads)   *pullup_reads   = pu;
     if (pulldown_reads) *pulldown_reads = pd;
@@ -457,7 +480,7 @@ bool sd_slave_measure_rise(sd_slave_t *s, uint32_t *miso_ticks,
     /* Hand MISO back to the state machine, driven high as before. */
     gpio_set_function(s->pin_miso, GPIO_FUNC_PIO0);
     miso_drive(s, true);
-    pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+    miso_park_high(s);
 
     if (miso_ticks) *miso_ticks = m;
     if (ref_ticks)  *ref_ticks  = ref;

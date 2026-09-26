@@ -94,6 +94,38 @@
 void rosco_reset_init(void);
 
 /*
+ * Runtime polarity and idle behaviour.
+ *
+ * Which of these is right depends on the switching hardware, which cannot be
+ * inspected from here, and getting it wrong holds the host in permanent reset —
+ * indistinguishable from a dead board. Observed on this bench: with a module
+ * whose channel was assumed to be a non-inverting open-drain translator, the
+ * Pico's pin measured released (see GET /reset/state: no output enable, no
+ * pulls, reading high) and the host was still held in reset. Disconnecting the
+ * high side freed it and reconnecting it asserted reset again.
+ *
+ * So the combination is settable instead of compiled in, and the four cases are:
+ *
+ *   assert_high=0 idle_drive=0  open-drain translator, idle high-Z. The original
+ *                               assumption. A channel that leaks, or one that
+ *                               inverts, holds reset here.
+ *   assert_high=0 idle_drive=1  same polarity, but the non-asserting level is
+ *                               driven rather than left to the module's 10k.
+ *                               Beats a leaky channel.
+ *   assert_high=1 idle_drive=1  a bare NPN or N-FET with its base/gate on this
+ *                               pin, or an INVERTING channel. Driving the idle
+ *                               level low is required, not optional: a floating
+ *                               base turns partly on and holds reset.
+ *   assert_high=1 idle_drive=0  a floating base. Never useful; rejected.
+ *
+ * Driving the idle level is safe in every arrangement this pin is documented for,
+ * because the pin always faces a gate, a base or a shifter's low side through a
+ * resistor — never the 5V reset node itself.
+ */
+bool rosco_reset_set_mode(bool assert_high, bool idle_drive);
+void rosco_reset_get_mode(bool *assert_high, bool *idle_drive);
+
+/*
  * Raw level on the pin, with no pulls and no probing — a pure read that cannot
  * disturb anything. High is the idle state (the module's 10k holds it there);
  * low means we are asserting reset, or something else is holding it.

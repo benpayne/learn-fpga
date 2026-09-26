@@ -33,8 +33,11 @@ extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
 extern bool     rosco_sd_probe_miso(bool *pu, bool *pd);
 extern bool     rosco_sd_measure_rise(uint32_t *m, uint32_t *r);
 extern void     rosco_sd_reset_pad_state(uint32_t *out);
+extern bool     rosco_sd_reset_set_mode(bool assert_high, bool idle_drive);
+extern void     rosco_sd_reset_get_mode(bool *assert_high, bool *idle_drive);
 extern bool     rosco_sd_reset_level(void);
 extern bool     rosco_sd_reset_wired(void);
+extern void     rosco_sd_get_park_stats(uint32_t *retries, uint32_t *failed);
 extern void     rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl,
                                        uint32_t *midbyte);
 extern uint32_t rosco_wd_reboots(void);
@@ -686,17 +689,21 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
         } else if (strcmp(conn->path, "/reset/state") == 0) {
             uint32_t p[8] = {0};
             rosco_sd_reset_pad_state(p);
+            bool m_ah = false, m_id = false;
+            rosco_sd_reset_get_mode(&m_ah, &m_id);
             static char rj[360];
             snprintf(rj, sizeof(rj),
                      "{\"pin\":%d,\"output_enable\":%lu,\"output_value\":%lu,"
                      "\"pull_up\":%lu,\"pull_down\":%lu,\"input_enable\":%lu,"
                      "\"output_disable\":%lu,\"funcsel\":%lu,\"level\":%lu,"
+                     "\"assert_high\":%d,\"idle_drive\":%d,"
                      "\"verdict\":\"%s\"}",
                      ROSCO_RESET_PIN,
                      (unsigned long)p[0], (unsigned long)p[1],
                      (unsigned long)p[2], (unsigned long)p[3],
                      (unsigned long)p[4], (unsigned long)p[5],
                      (unsigned long)p[6], (unsigned long)p[7],
+                     m_ah, m_id,
                      p[0] ? (p[1] ? "DRIVING HIGH"
                                   : "DRIVING LOW - asserting reset")
                           : (p[3] ? "input, pull-down engaged"
@@ -756,7 +763,23 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             handle_not_found(tpcb, conn);
         }
     } else if (strcmp(conn->method, "POST") == 0) {
-        if (strcmp(conn->path, "/rosco/reset") == 0) {
+        if (strcmp(conn->path, "/reset/mode") == 0) {
+            /* Which polarity and idle state suit the switching hardware cannot
+             * be known from here, and a wrong guess holds the host in permanent
+             * reset. Settable, so finding out costs one request rather than one
+             * reflash. Applied immediately. */
+            bool ah = strstr(conn->body_buf, "\"assert_high\":true") != NULL;
+            bool id = strstr(conn->body_buf, "\"idle_drive\":true")  != NULL;
+            bool ok = rosco_sd_reset_set_mode(ah, id);
+            static char mj[220];
+            snprintf(mj, sizeof(mj),
+                     ok ? "{\"ok\":true,\"assert_high\":%d,\"idle_drive\":%d}"
+                        : "{\"ok\":false,\"error\":\"assert_high with a high-Z idle "
+                          "leaves a transistor base floating, which holds reset\","
+                          "\"assert_high\":%d,\"idle_drive\":%d}",
+                     ah, id);
+            send_json(tpcb, conn, ok ? "200 OK" : "400 Bad Request", mj);
+        } else if (strcmp(conn->path, "/rosco/reset") == 0) {
             /* Zero the counters and reset the host, so what follows is exactly
              * one boot. This is why the endpoint does both. */
             uint32_t hold = 0;
@@ -1061,6 +1084,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
     uint8_t  pio_pc = 0, pio_txlvl = 0;
     uint32_t pio_midbyte = 0;
     rosco_sd_get_pio_state(&pio_pc, &pio_txlvl, &pio_midbyte);
+    uint32_t park_retries = 0, park_failed = 0;
+    rosco_sd_get_park_stats(&park_retries, &park_failed);
 
     uint32_t w_cs, w_rx, w_tx, w_cmds, w_blocks, w_unknown;
     uint8_t  w_last;
@@ -1115,7 +1140,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"wifi_reconnects\":%lu,"
              "\"reset_idle_high\":%s,"
              "\"pio\":{\"deassert_pc\":%u,\"deassert_txlvl\":%u,"
-             "\"midbyte_deasserts\":%lu},"
+             "\"midbyte_deasserts\":%lu,"
+             "\"miso_park_retries\":%lu,\"miso_park_failed\":%lu},"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
              "\"emulator_running\":%s,"
@@ -1136,6 +1162,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              rosco_sd_reset_level() ? "true" : "false",
              (unsigned)pio_pc, (unsigned)pio_txlvl,
              (unsigned long)pio_midbyte,
+             (unsigned long)park_retries, (unsigned long)park_failed,
              rssi,
              sd_is_present() ? "true" : "false",
              rosco_sd_is_running() ? "true" : "false",
