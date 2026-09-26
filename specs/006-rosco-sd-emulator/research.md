@@ -758,3 +758,34 @@ require a deliberate request for anything that drives a pin.
 
 Note also that R20's honesty fix and this bug are the same change. Making the endpoint stop lying
 was right; calling the new check from a polling path was not.
+
+## R23 — GET /reset/state, because "the Pico is holding reset" needed checking, not assuming
+
+With rosco reported as powered but held in reset by the Pico's output, `rosco_reset_pin_level()`
+reading HIGH was not enough to settle it: a level read cannot distinguish a released input from a
+pad that is misconfigured in some way that happens to read high.
+
+`GET /reset/state` reads the silicon directly — `sio_hw->gpio_oe`, `sio_hw->gpio_out`, the
+`padsbank0` pull-up/pull-down/input-enable/output-disable bits, and the `iobank0` function select:
+
+```
+pin 22   output_enable 0   output_value 0   pull_up 0   pull_down 0
+input_enable 1   output_disable 0   funcsel 5 (SIO)   level 1
+verdict: released: input, no pulls
+```
+
+**The pad is not driving and not pulling, and it reads high.** Whatever holds rosco in reset is
+not this pin's output. That does not clear the *path* from it — the level-shifter channel or its
+reference pins can still hold the node with the pin released — but it does move the search past
+the firmware, and it is a fact rather than an inference.
+
+Worth keeping as an endpoint. Three separate times this feature has produced a confident story
+about a pin from indirect evidence: MISO's idle level (R18, direction set without a level), the
+`/pins` probe perturbing what it measured (R22), and this. A register dump is eight words and
+ends the argument.
+
+Also moved `rosco_reset_init()` to the top of `main()`. It had been running on core1 after the SD
+card and disk image were opened, several seconds in, leaving GP22 in the RP2040's pad reset state
+— which has the internal pull-down enabled — for that whole window on every boot and reflash. A
+pull-down on the pin controlling a reset line is wrong regardless of whether a given shifter
+conducts at that level.

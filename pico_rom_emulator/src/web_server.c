@@ -32,6 +32,7 @@ extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
                                    bool *contended);
 extern bool     rosco_sd_probe_miso(bool *pu, bool *pd);
 extern bool     rosco_sd_measure_rise(uint32_t *m, uint32_t *r);
+extern void     rosco_sd_reset_pad_state(uint32_t *out);
 extern bool     rosco_sd_reset_level(void);
 extern bool     rosco_sd_reset_wired(void);
 extern void     rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl,
@@ -42,6 +43,7 @@ extern void     rosco_sd_get_bus_state(bool *cs_active, bool *host_absent,
                                        bool *miso_driven);
 extern bool     rosco_sd_reset_host(uint32_t hold_ms);
 #include "serial_bridge.h"
+#include "rosco_reset.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -681,6 +683,26 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
     if (strcmp(conn->method, "GET") == 0) {
         if (strcmp(conn->path, "/") == 0) {
             handle_get_root(tpcb, conn);
+        } else if (strcmp(conn->path, "/reset/state") == 0) {
+            uint32_t p[8] = {0};
+            rosco_sd_reset_pad_state(p);
+            static char rj[360];
+            snprintf(rj, sizeof(rj),
+                     "{\"pin\":%d,\"output_enable\":%lu,\"output_value\":%lu,"
+                     "\"pull_up\":%lu,\"pull_down\":%lu,\"input_enable\":%lu,"
+                     "\"output_disable\":%lu,\"funcsel\":%lu,\"level\":%lu,"
+                     "\"verdict\":\"%s\"}",
+                     ROSCO_RESET_PIN,
+                     (unsigned long)p[0], (unsigned long)p[1],
+                     (unsigned long)p[2], (unsigned long)p[3],
+                     (unsigned long)p[4], (unsigned long)p[5],
+                     (unsigned long)p[6], (unsigned long)p[7],
+                     p[0] ? (p[1] ? "DRIVING HIGH"
+                                  : "DRIVING LOW - asserting reset")
+                          : (p[3] ? "input, pull-down engaged"
+                                  : (p[2] ? "input, pull-up engaged"
+                                          : "released: input, no pulls")));
+            send_json(tpcb, conn, "200 OK", rj);
         } else if (strcmp(conn->path, "/pins") == 0) {
             bool cs=0, sck=0, mosi=0, miso=0, cont=0;
             bool tested = rosco_sd_read_pins(&cs, &sck, &mosi, &miso, &cont);

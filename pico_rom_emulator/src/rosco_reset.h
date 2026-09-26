@@ -100,6 +100,10 @@ void rosco_reset_init(void);
  */
 bool rosco_reset_pin_level(void);
 
+/* Fills 8 words: oe, out, pull-up, pull-down, input-enable, output-disable,
+ * funcsel, level. Purely a register read. */
+void rosco_reset_pad_state(uint32_t *out);
+
 /*
  * Is the level-shifter channel actually attached?
  *

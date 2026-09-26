@@ -4,6 +4,9 @@
 
 #include "pico/stdlib.h"
 #include "hardware/gpio.h"
+#include "hardware/structs/sio.h"
+#include "hardware/structs/padsbank0.h"
+#include "hardware/structs/iobank0.h"
 
 static uint32_t reset_count = 0;
 
@@ -32,6 +35,30 @@ void rosco_reset_init(void) {
            ROSCO_RESET_PIN, ROSCO_RESET_ACTIVE_LOW ? "LOW" : "HIGH",
            rosco_reset_pin_level() ? "high" : "LOW",
            rosco_reset_wired() ? "detected" : "NOT DETECTED");
+}
+
+/*
+ * Everything the silicon knows about this pad, read straight from the
+ * registers.
+ *
+ * The user reports rosco held in reset by the Pico's output while
+ * rosco_reset_pin_level() reads HIGH. Those cannot both describe a pin that is
+ * merely a released input, so the pad's own configuration is the thing to look
+ * at rather than another inference: output enable, the output value behind it,
+ * which pull is engaged, and the function select — a pad still assigned to a
+ * peripheral would ignore the SIO settings entirely.
+ */
+void rosco_reset_pad_state(uint32_t *out) {
+    const uint pin = ROSCO_RESET_PIN;
+    out[0] = (sio_hw->gpio_oe  >> pin) & 1u;   /* output enable            */
+    out[1] = (sio_hw->gpio_out >> pin) & 1u;   /* value it would drive     */
+    uint32_t pad = padsbank0_hw->io[pin];
+    out[2] = (pad >> 3) & 1u;                  /* PUE: pull-up engaged     */
+    out[3] = (pad >> 2) & 1u;                  /* PDE: pull-down engaged   */
+    out[4] = (pad >> 6) & 1u;                  /* IE: input enabled        */
+    out[5] = (pad >> 7) & 1u;                  /* OD: output disabled      */
+    out[6] = iobank0_hw->io[pin].ctrl & 0x1Fu; /* FUNCSEL, 5 = SIO         */
+    out[7] = gpio_get(pin);                    /* level as the pad sees it */
 }
 
 bool rosco_reset_pin_level(void) {
