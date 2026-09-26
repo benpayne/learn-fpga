@@ -32,11 +32,12 @@ extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
                                    bool *contended);
 extern bool     rosco_sd_probe_miso(bool *pu, bool *pd);
 extern bool     rosco_sd_measure_rise(uint32_t *m, uint32_t *r);
+extern bool     rosco_sd_reset_wired(void);
 extern uint32_t rosco_wd_reboots(void);
 extern uint32_t rosco_wd_last_core(void);
 extern void     rosco_sd_get_bus_state(bool *cs_active, bool *host_absent,
                                        bool *miso_driven);
-extern void     rosco_sd_reset_host(uint32_t hold_ms);
+extern bool     rosco_sd_reset_host(uint32_t hold_ms);
 #include "serial_bridge.h"
 
 #include <stdio.h>
@@ -734,9 +735,15 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             uint32_t hold = 0;
             const char *h = strstr(conn->body_buf, "\"hold_ms\"");
             if (h) { h += 9; while (*h == ' ' || *h == ':') h++; hold = (uint32_t)atoi(h); }
-            rosco_sd_reset_host(hold);
-            send_json(tpcb, conn, "200 OK",
-                      "{\"ok\":true,\"action\":\"counters zeroed, rosco reset\"}");
+            /* Reports what happened, not that the request parsed. Pulsing a
+             * pin wired to nothing used to answer ok:true, and a reset that
+             * silently did not happen reads as the host ignoring it. */
+            bool pulsed = rosco_sd_reset_host(hold);
+            send_json(tpcb, conn, pulsed ? "200 OK" : "503 Service Unavailable",
+                      pulsed
+                        ? "{\"ok\":true,\"action\":\"counters zeroed, rosco reset\"}"
+                        : "{\"ok\":false,\"error\":\"no level shifter detected on the "
+                          "reset pin; counters zeroed, rosco NOT reset\"}");
         } else if (strcmp(conn->path, "/reset") == 0) {
             handle_post_reset(tpcb, conn);
         } else if (strcmp(conn->path, "/serial") == 0) {
@@ -842,6 +849,7 @@ static const char INDEX_HTML[] =
     "card('Uptime',j.uptime_s+' s');"
     "if(j.wd_reboots)card('Watchdog resets',j.wd_reboots+' (core '+j.wd_stalled_core+')');"
     "if(j.wifi_reconnects)card('WiFi reconnects',j.wifi_reconnects);"
+    "card('rosco reset line',j.reset_wired?'shifter detected':'not connected');"
     "}).catch(()=>{})}"
     "function files(){fetch('/image/files').then(r=>r.json()).then(j=>{"
     "var m=document.getElementById('imgmeta');"
@@ -1074,6 +1082,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"uptime_s\":%lu,"
              "\"wd_reboots\":%lu,\"wd_stalled_core\":%lu,"
              "\"wifi_reconnects\":%lu,"
+             "\"reset_wired\":%s,"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
              "\"emulator_running\":%s,"
@@ -1091,6 +1100,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)rosco_wd_reboots(),
              (unsigned long)rosco_wd_last_core(),
              (unsigned long)wifi_reconnects,
+             rosco_sd_reset_wired() ? "true" : "false",
              rssi,
              sd_is_present() ? "true" : "false",
              rosco_sd_is_running() ? "true" : "false",

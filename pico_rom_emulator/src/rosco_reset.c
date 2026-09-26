@@ -23,14 +23,36 @@ void rosco_reset_init(void) {
     /* Preset the output register to the ASSERTING level, so switching the pin to
      * an output drives the right way with no glitch through the other state. */
     gpio_put(ROSCO_RESET_PIN, ROSCO_RESET_ACTIVE_LOW ? 0 : 1);
+    /* 10.6mA flows while asserted, discharging C10 through the series resistor.
+     * The default 4mA drive would sag and stretch the discharge. */
+    gpio_set_drive_strength(ROSCO_RESET_PIN, GPIO_DRIVE_STRENGTH_12MA);
     release();
-    printf("[RRST] rosco reset on GP%d, assert = %s, idle = high-Z\n",
-           ROSCO_RESET_PIN, ROSCO_RESET_ACTIVE_LOW ? "LOW" : "HIGH");
+    printf("[RRST] rosco reset on GP%d, assert = %s, idle = high-Z, "
+           "shifter %s\n",
+           ROSCO_RESET_PIN, ROSCO_RESET_ACTIVE_LOW ? "LOW" : "HIGH",
+           rosco_reset_wired() ? "detected" : "NOT DETECTED");
 }
 
-void rosco_reset_pulse(uint32_t hold_ms) {
+bool rosco_reset_wired(void) {
+    gpio_set_dir(ROSCO_RESET_PIN, GPIO_IN);
+    gpio_pull_down(ROSCO_RESET_PIN);
+    sleep_us(200);                      /* 50k into a short wire settles fast */
+    bool held_high = gpio_get(ROSCO_RESET_PIN);
+    gpio_disable_pulls(ROSCO_RESET_PIN);
+    return held_high;
+}
+
+bool rosco_reset_pulse(uint32_t hold_ms) {
+    if (!rosco_reset_wired()) {
+        printf("[RRST] no level shifter on GP%d; refusing to pulse\n",
+               ROSCO_RESET_PIN);
+        return false;
+    }
     if (hold_ms == 0) {
         hold_ms = ROSCO_RESET_MS;
+    }
+    if (hold_ms < ROSCO_RESET_MS) {
+        hold_ms = ROSCO_RESET_MS;   /* shorter than ~64ms does nothing at all */
     }
     if (hold_ms > 2000) {
         hold_ms = 2000;      /* nothing here needs longer, and a stuck reset is
@@ -46,6 +68,7 @@ void rosco_reset_pulse(uint32_t hold_ms) {
 
     reset_count++;
     printf("[RRST] released; rosco should be booting\n");
+    return true;
 }
 
 uint32_t rosco_reset_count(void) {

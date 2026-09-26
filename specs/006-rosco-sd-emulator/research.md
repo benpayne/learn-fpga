@@ -613,3 +613,45 @@ about whether the firmware is running. The cheap discriminators, in order: `wd_r
 `/status` (a wedge that recovered leaves a count), the CDC device node's creation time (a reset
 re-enumerates), and the 1200-baud touch (needs a live USB IRQ) — but treat a *negative* touch as
 weak evidence, since the touch has its own failure modes.
+
+## R20 — rosco's reset tap is an RC node, not a logic line (2026-09-26)
+
+Automatic reset needed a tap point on rosco r1.23. The obvious one is wrong, and the right one
+will destroy a GPIO if wired as a bare connection. Netlist reading by the rosco_m68k session
+from `design/r1.2/kicad/rosco_m68k.net`; the arithmetic below was recomputed here and agrees.
+
+**Not the RESET net (J3 pin 36).** A 68000 full reset needs RESET and HALT asserted together and
+HALT is not on J3, so pulling RESET alone resets the MFP and the glue logic but leaves the CPU
+running. That net also carries the CPU's own output from a RESET instruction, which a pull-down
+would fight mid-program.
+
+**The tap is the reset button's timing node** — S1 pin 1, equivalently 555 pin 2/6: held at 5V
+by R11 (2k2), with C10 (100uF) to ground. Pulling it low triggers the 555, which stretches the
+pulse and drives three 74LS01 open-collector gates that pull RESET and HALT low together. That
+is exactly what the button does; nothing else sits on the node.
+
+**The trap.** It is an RC timing node, not a logic line. In a BSS138 module the discharge
+current flows HV -> FET -> LV -> **into the GPIO**. 100uF charged to 5V through a bare wire is
+amps for an instant, far outside RP2040 pad limits. rosco's own button survives because R12
+(270R) is in series with it.
+
+So **~470R goes between HV1 and S1 pin 1**, and it is not optional:
+
+| | |
+|---|---|
+| peak sink | 5V / 470R = **10.6 mA** (so the pin is set to 12mA drive) |
+| node held at | 5 × 470/(470+2200) = **0.88 V** (555 triggers below 1.67 V) |
+| time to trigger | 1.65 × (470‖2200) × 100uF = **64 ms** |
+| recharge to 2/3 VCC | ~163 ms, which the 555 stretches by itself |
+
+Hence `ROSCO_RESET_MS` is now **250 ms**, not 150, and short requests are raised to it rather
+than honoured — under ~64 ms nothing happens at all, which would look like rosco ignoring the
+reset. The module's own 10k to 5V is harmless in parallel with the 2k2.
+
+**Presence detection, because the endpoint was lying.** `POST /rosco/reset` answered `ok:true`
+while pulsing a pin connected to nothing, for days. A reset that silently does not happen is
+indistinguishable from a host that ignored it, which is the same class of mistake as R19's "the
+Pico crashed". The module's 10k pull-up to 3.3V on LV1 beats the RP2040's ~50k internal
+pull-down, so engaging the pull-down and reading the pin distinguishes "shifter attached" from
+"nothing attached". `rosco_reset_pulse()` now refuses and returns false if nothing is there, the
+endpoint answers 503, and `/status` carries `reset_wired`.

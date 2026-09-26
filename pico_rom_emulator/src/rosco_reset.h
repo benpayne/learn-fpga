@@ -17,11 +17,13 @@
  * the Pico pin never is. Two arrangements, selected by ROSCO_RESET_ACTIVE_LOW:
  *
  *  ACTIVE LOW (default) — a BSS138-style bidirectional level-shifter channel.
- *    Pico -> low side (A), high side (B) -> the reset node. The channel is
- *    already an open-drain translator: driving A low turns the MOSFET on and
- *    pulls B low; leaving A high-Z lets the module's 10k pull-up hold the gate
- *    off. Fail-safe, because an unpowered Pico means VCCA = 0, gate off,
- *    reset released.
+ *    Pico -> low side (LV1), high side (HV1) -> A SERIES RESISTOR -> the node.
+ *    The channel is already an open-drain translator: driving LV1 low turns the
+ *    MOSFET on and pulls HV1 low; leaving LV1 high-Z lets the module's 10k
+ *    pull-up hold the gate off. Fail-safe, because an unpowered Pico means
+ *    VCCA = 0, gate off, reset released.
+ *
+ *    THE SERIES RESISTOR IS NOT OPTIONAL. See below.
  *
  *  ACTIVE HIGH — a bare N-MOSFET or NPN with its gate/base on the Pico pin,
  *    drain/collector on the reset node, source/emitter to ground. Needs a
@@ -48,19 +50,70 @@
 #define ROSCO_RESET_PIN 22
 #endif
 
-/* Long enough for any reset supervisor to latch; rosco's own button press is
- * far longer than this. */
+/*
+ * WHAT THIS PIN IS ACTUALLY CONNECTED TO, on rosco r1.23 — and why it needs a
+ * resistor rather than just a wire.
+ *
+ * The obvious tap, the RESET net on J3 pin 36, is the wrong one twice over. A
+ * 68000 full reset needs RESET and HALT asserted together and HALT is not on
+ * J3, so pulling RESET alone resets the MFP and glue logic but not the CPU. That
+ * net also carries the CPU's own output from a RESET instruction, which a
+ * pull-down would fight mid-program.
+ *
+ * The right tap is the reset button's timing node: S1 pin 1, equivalently 555
+ * pin 2/6, held at 5V by R11 (2k2) with C10 (100uF) to ground. A 555 stretches
+ * the pulse and drives a 74LS01 that pulls RESET and HALT low together, which is
+ * what the button does.
+ *
+ * That node is an RC timing node, not a logic line, and this is the trap: in a
+ * BSS138 module the discharge current flows HV -> FET -> LV -> INTO THIS GPIO.
+ * 100uF charged to 5V through a bare wire is amps for an instant, far outside
+ * RP2040 pad limits. rosco's own button survives it because it has R12 (270R)
+ * in series.
+ *
+ * So ~470R goes between HV1 and S1 pin 1:
+ *
+ *   peak sink          5V / 470R  = 10.6mA        (hence 12mA drive strength)
+ *   node held at       5 * 470/(470+2200) = 0.88V (555 triggers below 1.67V)
+ *   reaches trigger    1.65 * (470||2200) * 100uF = 64ms
+ *   recharge after     ~163ms, which the 555 stretches on its own
+ *
+ * Credit to the rosco_m68k session for the netlist reading; the numbers above
+ * were recomputed independently and agree.
+ */
+#ifndef ROSCO_RESET_SERIES_OHMS
+#define ROSCO_RESET_SERIES_OHMS 470
+#endif
+
+/* Must exceed the 64ms it takes the timing node to fall below the 555 trigger,
+ * with margin for tolerance on C10 and the resistors. */
 #ifndef ROSCO_RESET_MS
-#define ROSCO_RESET_MS 150
+#define ROSCO_RESET_MS 250
 #endif
 
 void rosco_reset_init(void);
 
-/* Assert for hold_ms (0 = ROSCO_RESET_MS), then release. Blocking; it runs on
- * core0 from the web handler and core1 keeps serving throughout, which matters
- * because rosco starts probing the card within about a second of coming out of
- * reset. */
-void rosco_reset_pulse(uint32_t hold_ms);
+/*
+ * Is the level-shifter channel actually attached?
+ *
+ * The module's 10k pull-up to 3.3V on LV1 beats the RP2040's ~50k internal
+ * pull-down, so the pin still reads high with the pull-down engaged. An
+ * unconnected pin does not. Worth distinguishing, because /rosco/reset used to
+ * answer ok:true while pulsing a pin wired to nothing — and a reset that
+ * silently does not happen is read as "the host ignored it".
+ */
+bool rosco_reset_wired(void);
+
+/*
+ * Assert for hold_ms (0 = ROSCO_RESET_MS), then release. Returns false without
+ * touching the pin if nothing is attached.
+ *
+ * Blocking; it runs on core0 from the web handler and core1 keeps serving
+ * throughout, which matters because rosco starts probing the card within about a
+ * second of coming out of reset. The hold is well inside the watchdog's window,
+ * which core0 stops petting for the duration.
+ */
+bool rosco_reset_pulse(uint32_t hold_ms);
 
 /* Number of resets issued, for the status page. */
 uint32_t rosco_reset_count(void);

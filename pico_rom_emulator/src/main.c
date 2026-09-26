@@ -276,14 +276,18 @@ void rosco_sd_get_tx_log(char *dst, int cap) {
 /* Block numbers the host requested, oldest first. */
 /* Zero every counter, then reset rosco — so a capture covers exactly one boot
  * of the host and nothing from before it. */
-void rosco_sd_reset_host(uint32_t hold_ms) {
+bool rosco_sd_reset_host(uint32_t hold_ms) {
     sd_emu_reset_stats(&emu);
     slave.stat_transactions = 0;
     slave.stat_rx_bytes     = 0;
     slave.stat_tx_bytes     = 0;
     slave.txn_log_count     = 0;
     slave.txn_log_next      = 0;
-    rosco_reset_pulse(hold_ms);
+    return rosco_reset_pulse(hold_ms);
+}
+
+bool rosco_sd_reset_wired(void) {
+    return rosco_reset_wired();
 }
 
 void rosco_sd_get_lba_log(char *dst, int cap) {
