@@ -207,13 +207,50 @@ static void cs_transition(sd_slave_t *s, bool cs_low) {
         s->txn_log_next = (uint8_t)((s->txn_log_next + 1) % SD_SLAVE_TXN_LOG);
         if (s->txn_log_count < SD_SLAVE_TXN_LOG) s->txn_log_count++;
 
-        /* Abort any outgoing transfer the host walked away from, but leave the
-         * state machine running — it resynchronises itself via jmp pin. */
+        /* Where the program was when the host let go, recorded before anything
+         * disturbs it. Offsets 2..10 mean a byte was in progress. */
+        uint32_t pc = s->pio->sm[s->sm].addr - s->offset;
+        s->stat_deassert_pc    = (uint8_t)pc;
+        s->stat_deassert_txlvl = (uint8_t)pio_sm_get_tx_fifo_level(s->pio, s->sm);
+        if (pc >= 2 && pc <= 10) {
+            s->stat_midbyte_deasserts++;
+        }
+
+        /* Abort any outgoing transfer the host walked away from. */
         if (s->dma_chan >= 0 && dma_channel_is_busy((uint)s->dma_chan)) {
             dma_channel_abort((uint)s->dma_chan);
             s->stat_dma_aborts++;
         }
+
+        /*
+         * Put the machine back on a byte boundary with empty shift registers.
+         *
+         * Clearing the FIFOs is not enough. If the host released chip select
+         * part way through a byte, the program is stalled on `wait 1 pin 1`
+         * with a word already pulled into the OSR — and the next transaction's
+         * first clocks finish shifting THAT out. The host then reads a leftover
+         * data byte where it expects 0xFF, which is fatal: rosco's R1 poll runs
+         * `while (result & 0x80)`, so any leftover byte with bit 7 clear is
+         * accepted as the R1 and the read is abandoned.
+         *
+         * pio_sm_restart() clears the OSR, the ISR and the bit counters and
+         * releases the stall; the jmp then forces the PC back to `restart`, so
+         * every transaction begins byte-aligned with nothing inherited. This is
+         * what bus_acquire() used to guarantee before chip select moved into the
+         * program, and it was lost with it.
+         *
+         * Safe to inject here: chip select is high, so nothing is clocking. If
+         * the host re-asserts before this runs, the worst case is one failed
+         * command, which is the situation this replaces rather than creates.
+         */
         pio_sm_clear_fifos(s->pio, s->sm);
+        pio_sm_restart(s->pio, s->sm);
+        pio_sm_exec(s->pio, s->sm, pio_encode_jmp(s->offset));
+
+        /* MISO's level survives restart as whatever the last OUT left, so park
+         * it high again — the host's next wait_for_card() needs 0xFF. */
+        pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
+
         sd_emu_cs_deassert(s->emu);
     }
 

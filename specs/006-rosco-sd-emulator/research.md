@@ -668,3 +668,47 @@ txns 3   cmds 7   blocks 1   unknown 0   badend 0   rderr 0
 A **single** CMD0 — against 6 on a manual reset earlier the same day and 100 when MISO was
 idling low (R18). The debug loop no longer needs a human at the button: zero the counters, reset
 the host, read the counters, all over HTTP.
+
+## R21 — the host releases CS mid-byte, every time, and the OSR carried the leftover (2026-09-26)
+
+After R18 fixed initialisation, a second CMD17 failed immediately: LBA 0 read completely (529
+bytes) and the next read was abandoned after 8 bytes. rosco's side accounted for those 8 as
+1 (`wait_for_card` saw 0xFF) + 6 (command) + 1, and that last byte must have had bit 7 clear and
+been non-zero, because `BBSD_command` polls `while (result & 0x80)` and would otherwise have kept
+clocking.
+
+**The transmit log for that transaction was empty.** We handed the PIO nothing at all, so the
+byte rosco accepted as an R1 did not come from the emulator. It came from the state machine.
+
+**Measured, not deduced.** Recording the program counter at every CS release showed
+`midbyte_deasserts: 119 of 119` at **PC 8** — `wait 0 pin 1` inside the bit loop. rosco releases
+chip select part way through a byte on *every single transaction*. At that point a word has
+already been pulled into the OSR and is partly shifted out, and the program is stalled on a level
+wait that only the next transaction's clocks can satisfy. So the next transaction's first clocks
+finished shifting out **the tail of the previous block's data**.
+
+`pio_sm_clear_fifos()` on deassert did not help: it empties the FIFOs and leaves the OSR alone.
+
+Whether this was fatal depended on the leftover byte's value, which is why it looked
+intermittent and why it appeared to track unrelated changes. A leftover of 0xFF is invisible —
+it is what the host polls through anyway. A leftover with bit 7 clear is accepted as the R1 and
+the read is abandoned. Block 0 of this image ends `55 AA`, and 0x55 is exactly such a byte.
+
+**Fix.** On CS release: abort the DMA, clear the FIFOs, then `pio_sm_restart()` — which clears
+the OSR, the ISR and the bit counters and releases the stall — and force the PC back to
+`restart`. Then re-park MISO high, since restart leaves the pin at whatever the last OUT drove.
+Every transaction now begins byte-aligned with nothing inherited.
+
+`bus_acquire()` guaranteed exactly this before chip select moved into the PIO program, and the
+guarantee was lost with it. That is the second bug from the same deletion — R18 was the first —
+and both were silent, because the code that documented the invariant became unreachable while
+the invariant still mattered.
+
+**Result, same reset, same image:** 116 blocks, `unknown 0`, `badend 0`, `rderr 0`, every
+transaction 531 bytes carrying exactly 1 command. Where the previous run stopped at 1 block.
+
+**Pattern, now four for four.** Every bug in this feature has been "correct bytes, wrong time":
+telemetry `printf` blocking mid-payload, R1 arriving before the token, MISO's idle level, and now
+a byte straddling two transactions. The host-side test harness models the wire faithfully and has
+no shift registers, no FIFOs and no notion of when chip select falls, so it cannot catch any of
+them. Byte *ordering and timing* are part of this contract, not an implementation detail.

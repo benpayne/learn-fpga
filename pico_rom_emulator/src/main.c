@@ -286,6 +286,12 @@ bool rosco_sd_reset_host(uint32_t hold_ms) {
     return rosco_reset_pulse(hold_ms);
 }
 
+void rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl, uint32_t *midbyte) {
+    if (pc)      *pc      = slave.stat_deassert_pc;
+    if (txlvl)   *txlvl   = slave.stat_deassert_txlvl;
+    if (midbyte) *midbyte = slave.stat_midbyte_deasserts;
+}
+
 bool rosco_sd_reset_wired(void) {
     return rosco_reset_wired();
 }

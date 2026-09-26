@@ -106,6 +106,22 @@ typedef struct {
     uint32_t  stat_dma_aborts;
 
 
+    /*
+     * State of the state machine at the moment chip select was released.
+     *
+     * The program's PC says whether a byte was in progress. Offsets 2..10 are
+     * `mov x` through `jmp y--`, i.e. a word has been pulled into the OSR and is
+     * partway shifted out; 0, 1, 11 and 12 sit on byte boundaries. A deassert at
+     * 2..10 used to leave the machine stalled on `wait 1 pin 1` with real data
+     * still in the OSR, and the NEXT transaction's first clocks would shift that
+     * out — a leftover data byte where the host expects 0xFF. It is now reset,
+     * but the counter stays: it says how often the host walks away mid-byte,
+     * which is the condition that made it possible.
+     */
+    uint8_t   stat_deassert_pc;
+    uint8_t   stat_deassert_txlvl;
+    uint32_t  stat_midbyte_deasserts;
+
     /* The first bytes we hand to the PIO after a CS assert, in order. Receive
      * logging shows what the host sent; this shows what it should have read
      * back, which is the other half needed to explain a host that accepts our

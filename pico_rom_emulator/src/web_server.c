@@ -33,6 +33,8 @@ extern bool     rosco_sd_read_pins(bool *cs, bool *sck, bool *mosi, bool *miso,
 extern bool     rosco_sd_probe_miso(bool *pu, bool *pd);
 extern bool     rosco_sd_measure_rise(uint32_t *m, uint32_t *r);
 extern bool     rosco_sd_reset_wired(void);
+extern void     rosco_sd_get_pio_state(uint8_t *pc, uint8_t *txlvl,
+                                       uint32_t *midbyte);
 extern uint32_t rosco_wd_reboots(void);
 extern uint32_t rosco_wd_last_core(void);
 extern void     rosco_sd_get_bus_state(bool *cs_active, bool *host_absent,
@@ -1031,6 +1033,10 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
                                    / 1000000ULL);
     int rssi = web_server_get_rssi();
     uint32_t blocks = rosco_sd_image_blocks();
+    uint8_t  pio_pc = 0, pio_txlvl = 0;
+    uint32_t pio_midbyte = 0;
+    rosco_sd_get_pio_state(&pio_pc, &pio_txlvl, &pio_midbyte);
+
     uint32_t w_cs, w_rx, w_tx, w_cmds, w_blocks, w_unknown;
     uint8_t  w_last;
     rosco_sd_get_wire_stats(&w_cs, &w_rx, &w_tx, &w_cmds, &w_blocks,
@@ -1083,6 +1089,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"wd_reboots\":%lu,\"wd_stalled_core\":%lu,"
              "\"wifi_reconnects\":%lu,"
              "\"reset_wired\":%s,"
+             "\"pio\":{\"deassert_pc\":%u,\"deassert_txlvl\":%u,"
+             "\"midbyte_deasserts\":%lu},"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
              "\"emulator_running\":%s,"
@@ -1101,6 +1109,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)rosco_wd_last_core(),
              (unsigned long)wifi_reconnects,
              rosco_sd_reset_wired() ? "true" : "false",
+             (unsigned)pio_pc, (unsigned)pio_txlvl,
+             (unsigned long)pio_midbyte,
              rssi,
              sd_is_present() ? "true" : "false",
              rosco_sd_is_running() ? "true" : "false",
