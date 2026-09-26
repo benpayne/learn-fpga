@@ -92,10 +92,10 @@ typedef struct {
      * from data that happened to frame. Keeps the most recent frames; 6 bytes
      * each, oldest overwritten.
      */
-#define SD_EMU_UNKNOWN_LOG 8
-    uint8_t  unknown_log[SD_EMU_UNKNOWN_LOG][6];
-    uint8_t  unknown_log_count;   /* frames stored, capped at the array size */
-    uint8_t  unknown_log_next;    /* write cursor */
+#define SD_EMU_FRAME_LOG 8
+    uint8_t  frame_log[SD_EMU_FRAME_LOG][6];
+    uint8_t  frame_log_count;   /* frames stored, capped at the array size */
+    uint8_t  frame_log_next;    /* write cursor */
 
     /* Block numbers the host has asked for, in order. Which LBAs a host reads
      * says what it was looking for and whether it found it — a boot sector, a

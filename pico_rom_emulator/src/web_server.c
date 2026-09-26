@@ -24,7 +24,7 @@ extern void     rosco_sd_get_wire_stats2(uint32_t *bad_endbit,
                                          uint32_t *read_errors,
                                          uint32_t *byte_addressed);
 extern void     rosco_sd_get_cmd_hist(uint16_t *dst, int n);
-extern void     rosco_sd_get_unknown_log(char *dst, int cap);
+extern void     rosco_sd_get_frame_log(char *dst, int cap);
 extern void     rosco_sd_get_txn_log(char *dst, int cap);
 extern void     rosco_sd_get_lba_log(char *dst, int cap);
 extern void     rosco_sd_get_tx_log(char *dst, int cap);
@@ -204,6 +204,39 @@ static void   upload_finish(struct tcp_pcb *tpcb, http_conn_t *conn);
 // WiFi initialization
 // ---------------------------------------------------------------------------
 
+/*
+ * WiFi reconnection.
+ *
+ * cyw43 does not re-associate by itself. web_server_poll() used to be one call
+ * to cyw43_arch_poll(), so once the access point dropped us the link was gone
+ * until someone power-cycled the board — and from the outside that is
+ * indistinguishable from a crashed emulator, which is how it was misread twice.
+ * The card kept being served correctly the whole time; only the web UI was
+ * missing.
+ *
+ * Connect ASYNCHRONOUSLY. cyw43_arch_wifi_connect_timeout_ms() blocks for its
+ * whole timeout, and core0 blocking is exactly what the watchdog now reboots
+ * for, so a blocking reconnect would turn a recoverable dropout into a reset
+ * loop. The async call returns immediately and the link status is polled.
+ */
+#define WIFI_LINK_CHECK_MS   2000
+#define WIFI_BACKOFF_MIN_MS  5000
+#define WIFI_BACKOFF_MAX_MS  30000
+/* JOIN or NOIP for this long means association stalled — DHCP not answering,
+ * say — so stop waiting and start over. */
+#define WIFI_JOIN_PATIENCE_MS 20000
+
+static char     wifi_ssid_saved[64];
+static char     wifi_pass_saved[64];
+static absolute_time_t wifi_next_check;
+static absolute_time_t wifi_retry_after;
+static absolute_time_t wifi_joining_since;
+static uint32_t wifi_backoff_ms = WIFI_BACKOFF_MIN_MS;
+static uint32_t wifi_reconnects;
+static int      wifi_last_status = CYW43_LINK_UP;
+
+uint32_t web_server_wifi_reconnects(void) { return wifi_reconnects; }
+
 bool web_server_init(const char *ssid, const char *password,
                      const char *hostname) {
     boot_time = get_absolute_time();
@@ -228,6 +261,10 @@ bool web_server_init(const char *ssid, const char *password,
         printf("[WIFI] cyw43_arch_init failed\n");
         return false;
     }
+
+    /* Kept for reconnection; core1 owns the card and cannot be asked again. */
+    snprintf(wifi_ssid_saved, sizeof(wifi_ssid_saved), "%s", ssid);
+    snprintf(wifi_pass_saved, sizeof(wifi_pass_saved), "%s", password);
 
     web_server_started = true;   /* the stack exists now; polling is legal */
     cyw43_arch_enable_sta_mode();
@@ -300,6 +337,66 @@ void web_server_poll(void) {
         return;
     }
     cyw43_arch_poll();
+
+    if (!time_reached(wifi_next_check)) {
+        return;
+    }
+    wifi_next_check = make_timeout_time_ms(WIFI_LINK_CHECK_MS);
+
+    int st = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    if (st != wifi_last_status) {
+        printf("[WIFI] link status %d -> %d\n", wifi_last_status, st);
+        wifi_last_status = st;
+    }
+
+    if (st == CYW43_LINK_UP) {
+        if (!wifi_connected && netif_default) {
+            printf("[WIFI] back up, IP: %s\n",
+                   ipaddr_ntoa(netif_ip4_addr(netif_default)));
+        }
+        wifi_connected   = true;
+        wifi_backoff_ms  = WIFI_BACKOFF_MIN_MS;
+        wifi_joining_since = nil_time;
+        return;
+    }
+
+    wifi_connected = false;
+
+    /* Associating, or associated without an address yet. Give it a while, but
+     * not forever — a stalled join never resolves on its own. */
+    if (st == CYW43_LINK_JOIN || st == CYW43_LINK_NOIP) {
+        if (is_nil_time(wifi_joining_since)) {
+            wifi_joining_since = get_absolute_time();
+            return;
+        }
+        if (absolute_time_diff_us(wifi_joining_since, get_absolute_time())
+                < (int64_t)WIFI_JOIN_PATIENCE_MS * 1000) {
+            return;
+        }
+        printf("[WIFI] join stalled at status %d; starting over\n", st);
+    }
+
+    if (!time_reached(wifi_retry_after)) {
+        return;
+    }
+
+    wifi_reconnects++;
+    wifi_joining_since = nil_time;
+    printf("[WIFI] reconnecting to '%s' (attempt %lu, next retry in %lums)\n",
+           wifi_ssid_saved, (unsigned long)wifi_reconnects,
+           (unsigned long)wifi_backoff_ms);
+
+    int err = cyw43_arch_wifi_connect_async(wifi_ssid_saved, wifi_pass_saved,
+                                            CYW43_AUTH_WPA2_AES_PSK);
+    if (err != 0) {
+        printf("[WIFI] connect_async failed (err=%d)\n", err);
+    }
+
+    wifi_retry_after = make_timeout_time_ms(wifi_backoff_ms);
+    wifi_backoff_ms *= 2;
+    if (wifi_backoff_ms > WIFI_BACKOFF_MAX_MS) {
+        wifi_backoff_ms = WIFI_BACKOFF_MAX_MS;
+    }
 }
 
 bool web_server_wifi_connected(void) {
@@ -744,6 +841,7 @@ static const char INDEX_HTML[] =
     "card('SD card',j.sd_present?'mounted':'absent')+"
     "card('Uptime',j.uptime_s+' s');"
     "if(j.wd_reboots)card('Watchdog resets',j.wd_reboots+' (core '+j.wd_stalled_core+')');"
+    "if(j.wifi_reconnects)card('WiFi reconnects',j.wifi_reconnects);"
     "}).catch(()=>{})}"
     "function files(){fetch('/image/files').then(r=>r.json()).then(j=>{"
     "var m=document.getElementById('imgmeta');"
@@ -950,7 +1048,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
     /* Raw bytes of frames we declined to answer — the only way to tell a real
      * command from data that happened to frame. */
     static char ulog[256];
-    rosco_sd_get_unknown_log(ulog, sizeof(ulog));
+    rosco_sd_get_frame_log(ulog, sizeof(ulog));
 
     static char tlog[128];
     rosco_sd_get_txn_log(tlog, sizeof(tlog));
@@ -975,13 +1073,14 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"swap_pending\":%s,"
              "\"uptime_s\":%lu,"
              "\"wd_reboots\":%lu,\"wd_stalled_core\":%lu,"
+             "\"wifi_reconnects\":%lu,"
              "\"wifi_rssi\":%d,"
              "\"sd_present\":%s,"
              "\"emulator_running\":%s,"
              "\"wire\":{\"cs\":%lu,\"rx\":%lu,\"tx\":%lu,\"cmds\":%lu,"
              "\"blocks\":%lu,\"unknown\":%lu,\"badend\":%lu,"
              "\"rderr\":%lu,\"byteaddr\":%lu,\"last_cmd\":%u,\"hist\":\"%s\","
-             "\"unknown_frames\":\"%s\","
+             "\"last_frames\":\"%s\","
              "\"txns\":\"%s\",\"lbas\":\"%s\",\"tx\":\"%s\"}}",
              SD_IMAGE_PATH,
              (unsigned long)blocks,
@@ -991,6 +1090,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)uptime_s,
              (unsigned long)rosco_wd_reboots(),
              (unsigned long)rosco_wd_last_core(),
+             (unsigned long)wifi_reconnects,
              rssi,
              sd_is_present() ? "true" : "false",
              rosco_sd_is_running() ? "true" : "false",

@@ -305,11 +305,11 @@ void rosco_sd_get_txn_log(char *dst, int cap) {
 }
 
 /* Raw bytes of recent unimplemented frames, as "4a.00.00.00.00.ff ..." */
-void rosco_sd_get_unknown_log(char *dst, int cap) {
+void rosco_sd_get_frame_log(char *dst, int cap) {
     int p = 0;
     dst[0] = '\0';
-    for (int i = 0; i < emu.unknown_log_count && p < cap - 24; i++) {
-        const uint8_t *f = emu.unknown_log[i];
+    for (int i = 0; i < emu.frame_log_count && p < cap - 24; i++) {
+        const uint8_t *f = emu.frame_log[i];
         p += snprintf(dst + p, cap - p, "%s%02x.%02x.%02x.%02x.%02x.%02x",
                       p ? " " : "", f[0], f[1], f[2], f[3], f[4], f[5]);
     }

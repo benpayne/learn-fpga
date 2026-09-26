@@ -223,13 +223,13 @@ static void log_frame(sd_emu_t *e);
 
 /* Keep the raw bytes of a frame, answered or not. */
 static void log_frame(sd_emu_t *e) {
-    uint8_t slot = e->unknown_log_next % SD_EMU_UNKNOWN_LOG;
+    uint8_t slot = e->frame_log_next % SD_EMU_FRAME_LOG;
     for (int i = 0; i < 6; i++) {
-        e->unknown_log[slot][i] = e->cmd[i];
+        e->frame_log[slot][i] = e->cmd[i];
     }
-    e->unknown_log_next = (uint8_t)((e->unknown_log_next + 1) % SD_EMU_UNKNOWN_LOG);
-    if (e->unknown_log_count < SD_EMU_UNKNOWN_LOG) {
-        e->unknown_log_count++;
+    e->frame_log_next = (uint8_t)((e->frame_log_next + 1) % SD_EMU_FRAME_LOG);
+    if (e->frame_log_count < SD_EMU_FRAME_LOG) {
+        e->frame_log_count++;
     }
 }
 
@@ -389,8 +389,8 @@ void sd_emu_reset_stats(sd_emu_t *e) {
     e->stat_byte_addressed = 0;
     e->stat_last_cmd     = 0;
     memset(e->stat_cmd_count, 0, sizeof(e->stat_cmd_count));
-    e->unknown_log_count = 0;
-    e->unknown_log_next  = 0;
+    e->frame_log_count = 0;
+    e->frame_log_next  = 0;
     e->lba_log_count     = 0;
     e->lba_log_next      = 0;
 }

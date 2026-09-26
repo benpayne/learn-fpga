@@ -500,9 +500,15 @@ Two further observations narrowed it to a deadlock rather than a crash:
 
 - ARP for the Pico's address went INCOMPLETE. The WiFi link was gone, not just TCP.
 - `stty -F /dev/ttyACM0 1200` did not re-enumerate it. The SDK's BOOTSEL-via-baud path runs
-  from the USB interrupt, so its silence means **no interrupts were being serviced** while the
-  chip remained powered and enumerated. A crash leaves the USB IRQ alive. A hardware spinlock
-  taken with interrupts disabled does not.
+  from the USB interrupt, so this looked like proof that **no interrupts were being serviced**.
+
+  **That inference was wrong — see R19.** The same test on the next occurrence re-enumerated
+  immediately, so the firmware was alive both times and the outage was a WiFi dropout. Why the
+  first touch did nothing is unexplained; it followed a 12 s `cat` of the port, so the line-state
+  transition the SDK watches for may simply not have been generated. One negative result from a
+  path with its own failure modes was not the proof it was presented as. The cross-core race
+  below is a real defect and worth fixing on its own terms, but it was not established as the
+  cause of this outage.
 
 **Cause.** The `/pins` diagnostics added earlier that day called `sd_slave_probe_miso()`,
 `sd_slave_measure_rise()` and the contention check in `sd_slave_read_pins()` directly from the
@@ -572,3 +578,38 @@ It worked before only by luck: once any byte is clocked with an empty TX FIFO th
 shifts out 0xFF and MISO stays high afterwards, so a host that had already completed one
 transaction was unaffected. Every Pico reflash reintroduced it — which is why it looked like it
 came and went with unrelated changes such as fitting or pulling the Xosera card.
+
+
+## R19 — "the Pico crashed" was a WiFi dropout, twice (2026-09-26)
+
+The firmware went unreachable again: no HTTP, ARP FAILED, and nine minutes without a USB
+re-enumeration, so it had not rebooted. By R17's reasoning that is a wedge.
+
+It was not. `stty -F /dev/ttyACM0 1200` re-enumerated the device immediately (104 -> 105) and it
+came up in BOOTSEL, which requires a live USB interrupt and a running firmware. **The emulator
+was fine the whole time and the card was still being served.** What had died was the WiFi
+association.
+
+And the watchdog added in R17 proves the same thing independently, which is why it was worth
+adding: `wd_reboots` stayed 0, meaning core0 kept reaching the top of its loop and petting it
+throughout. A wedged core0 would have reset the board within 8 s.
+
+**Cause.** `web_server_poll()` was one call to `cyw43_arch_poll()`. cyw43 does not re-associate
+by itself, so once the access point dropped us the link was gone until a power cycle. From the
+outside that is indistinguishable from a crashed emulator, which is how it was misread twice —
+including in R17, confidently, from a single negative BOOTSEL test.
+
+**Fix.** Poll `cyw43_tcpip_link_status()` every 2 s and re-associate with exponential backoff
+(5 s to 30 s), plus a 20 s patience limit on a JOIN/NOIP that never completes. `/status` reports
+`wifi_reconnects`.
+
+The reconnect is **asynchronous** — `cyw43_arch_wifi_connect_async()`, not
+`cyw43_arch_wifi_connect_timeout_ms()`. The blocking variant blocks core0 for its whole timeout,
+and core0 blocking is exactly what the new watchdog resets for, so a blocking reconnect would
+convert a recoverable dropout into a reset loop. The two features have to be designed together.
+
+**Lesson, and it is the same one as R17's own postscript.** Ping and HTTP failing says nothing
+about whether the firmware is running. The cheap discriminators, in order: `wd_reboots` in
+`/status` (a wedge that recovered leaves a count), the CDC device node's creation time (a reset
+re-enumerates), and the 1200-baud touch (needs a live USB IRQ) — but treat a *negative* touch as
+weak evidence, since the touch has its own failure modes.
