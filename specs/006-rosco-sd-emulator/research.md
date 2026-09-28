@@ -789,3 +789,41 @@ card and disk image were opened, several seconds in, leaving GP22 in the RP2040'
 — which has the internal pull-down enabled — for that whole window on every boot and reflash. A
 pull-down on the pin controlling a reset line is wrong regardless of whether a given shifter
 conducts at that level.
+
+## R24 — SET PINS cannot drive an input, and a cached flag made it permanent (2026-09-26)
+
+The verified park added after R23 immediately earned its keep: `miso_park_failed` reached **89**
+with `miso_park_retries` at **0**. All eight attempts failing every time, and MISO measured low
+with the bus idle, while `miso_driven` claimed the pin was an output. 1463 commands from rosco and
+**zero** blocks read.
+
+`SET PINS` only changes a pad's output **value**. With the pin direction set to input it drives
+nothing, so the park silently did nothing and MISO rested wherever the line sat.
+
+**Why it could never recover.** `miso_drive()` began with
+
+```c
+if (s->miso_driven == drive) return;
+```
+
+so once that cached flag disagreed with the hardware, nothing could put it right — every future
+call to set the direction was skipped as redundant. And the hardware *can* change underneath it:
+both `pio_sm_restart()` and `pio_sm_set_consecutive_pindirs()` work by injecting instructions and
+temporarily rewriting PINCTRL, which is exactly what the R21 deassert path added.
+
+Fix: `miso_park_high()` forces the direction unconditionally on every attempt before the SET, and
+`miso_drive()` no longer has the fast path. The flag is a report of what was last asked for, never
+a reason to skip asking. Two register writes on a path that runs between transactions.
+
+Result: MISO idles high, `miso_park_failed` 0, `miso_park_retries` 0 — so the SET was never the
+problem, the direction was.
+
+**This is the real explanation for R18 and R21.** R18 saw MISO driven low at init and fixed it by
+parking high there; R21 saw a load go from 1 block to 116 and credited a stale-OSR story it could
+not prove. Both were this: a direction that was not what the code believed. A cached "we already
+did that" is worse than no cache, because it converts a transient disagreement into a permanent
+one — and it defeats exactly the retry that would otherwise paper over it.
+
+**Note the sequence that found it.** R23's register dump, then a park that checked its own work,
+then the counter. Three diagnostics, each one narrowing the claim, after several turns of confident
+wrong theories. The counters were worth more than the reasoning.

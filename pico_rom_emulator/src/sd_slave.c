@@ -42,6 +42,26 @@
  */
 static void miso_park_high(sd_slave_t *s) {
     for (int attempt = 0; attempt < 8; attempt++) {
+        /*
+         * Force the direction as well as the level, every attempt, ignoring the
+         * cached miso_driven flag.
+         *
+         * SET PINS only changes the pad's output VALUE; with the pin direction
+         * set to input it drives nothing, so the park silently does nothing and
+         * MISO sits wherever the line rests. That is what was happening:
+         * miso_park_failed reached 89 with retries at 0 — all eight attempts
+         * failing — while miso_driven claimed the pin was an output.
+         *
+         * miso_drive() returns early when its cached flag already matches the
+         * request, so once that flag disagreed with the hardware nothing could
+         * put it right. pio_sm_restart() and pio_sm_set_consecutive_pindirs()
+         * both work by injecting instructions and temporarily rewriting PINCTRL,
+         * so a direction can change under the cache. Writing it unconditionally
+         * here costs two register writes on a path that runs between
+         * transactions.
+         */
+        pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, true);
+        s->miso_driven = true;
         pio_sm_exec(s->pio, s->sm, pio_encode_set(pio_pins, 1));
         if (gpio_get(s->pin_miso)) {
             if (attempt > 0) {
@@ -54,9 +74,15 @@ static void miso_park_high(sd_slave_t *s) {
 }
 
 static void miso_drive(sd_slave_t *s, bool drive) {
-    if (s->miso_driven == drive) {
-        return;
-    }
+    /*
+     * No early return when the cached flag already matches.
+     *
+     * It used to skip the register write in that case, which turned any
+     * disagreement between the flag and the hardware into a permanent one — and
+     * the hardware can change underneath it, since pio_sm_restart() and the
+     * pindirs helper both inject instructions and rewrite PINCTRL. The flag is
+     * now a report of what we last asked for, never a reason to skip asking.
+     */
     pio_sm_set_consecutive_pindirs(s->pio, s->sm, s->pin_miso, 1, drive);
     s->miso_driven = drive;
 }
