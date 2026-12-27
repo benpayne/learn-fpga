@@ -14,6 +14,11 @@
  *                     CMD59 -> R1 == 0 (CRC off)
  *   BBSD_read_block() CMD17 -> R1 == 0, poll to 0xFE, 512 data, 2 CRC
  *
+ * Beavix also writes, one block at a time:
+ *
+ *   CMD24 -> R1 == 0; host sends 0xFE, 512 data, 2 CRC; polls past 0xFF for
+ *            the data response (0x05), then waits for 0xFF (not busy)
+ *
  * Two behaviours of that driver shape this file:
  *
  * 1. Before every command rosco calls wait_for_card(), which reads bytes until
@@ -328,6 +333,28 @@ static void execute_command(sd_emu_t *e) {
         respond_r1(e, current_r1(e));
         break;
 
+    case 24:  /* WRITE_BLOCK (Beavix). Block-addressed, as for CMD17.
+               * Silent when no writer is set, like any unimplemented command:
+               * the host sees no R1 and treats the card as read only. */
+        if (e->write_block == NULL) {
+            e->stat_unknown_cmds++;
+            break;
+        }
+        if (e->idle) {
+            respond_r1(e, current_r1(e));
+            break;
+        }
+        if (arg >= e->num_blocks) {
+            e->stat_write_errors++;
+            respond_r1(e, SD_R1_ADDRESS_ERROR);
+            break;
+        }
+        respond_r1(e, SD_R1_READY);
+        e->wr_block = arg;
+        e->wr_count = 0;
+        e->wr_state = SD_EMU_WR_TOKEN;
+        break;
+
     case 12:  /* STOP_TRANSMISSION — not used by bbsd.c, answered for safety */
         respond_r1(e, current_r1(e));
         break;
@@ -355,6 +382,18 @@ static void execute_command(sd_emu_t *e) {
 }
 
 void sd_emu_service(sd_emu_t *e) {
+    if (e->wr_state == SD_EMU_WR_PENDING) {
+        /* The host is polling and sees 0xFF until the answer is queued. */
+        bool ok = e->write_block(e->wr_block, block_buf, e->write_ctx);
+        if (ok) {
+            e->stat_blocks_written++;
+        } else {
+            e->stat_write_errors++;
+        }
+        e->wr_state = SD_EMU_WR_NONE;
+        txq_push(e, ok ? SD_DATA_ACCEPTED : SD_DATA_WRITE_ERROR);
+        return;
+    }
     if (!e->block_pending) {
         return;
     }
@@ -380,10 +419,17 @@ void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
     e->num_blocks = (num_blocks / 1024u) * 1024u;
 }
 
+void sd_emu_set_writer(sd_emu_t *e, sd_emu_write_block_fn fn, void *ctx) {
+    e->write_block = fn;
+    e->write_ctx   = ctx;
+}
+
 void sd_emu_reset_stats(sd_emu_t *e) {
     e->stat_commands     = 0;
     e->stat_blocks_read  = 0;
     e->stat_read_errors  = 0;
+    e->stat_blocks_written = 0;
+    e->stat_write_errors = 0;
     e->stat_unknown_cmds = 0;
     e->stat_bad_endbit   = 0;
     e->stat_byte_addressed = 0;
@@ -397,13 +443,20 @@ void sd_emu_reset_stats(sd_emu_t *e) {
 
 void sd_emu_cs_assert(sd_emu_t *e) {
     /* Only framing resets. Whether the card has completed ACMD41 must survive:
-     * rosco raises and drops CS repeatedly across a single init sequence. */
+     * rosco raises and drops CS repeatedly across a single init sequence.
+     * The transport also calls this when receive bytes were lost, so a block
+     * being received is abandoned too (a complete one still gets written):
+     * the host gets no data response and its write fails visibly. */
     e->cmd_len = 0;
+    if (e->wr_state != SD_EMU_WR_PENDING) {
+        e->wr_state = SD_EMU_WR_NONE;
+    }
 }
 
 void sd_emu_cs_deassert(sd_emu_t *e) {
     e->cmd_len = 0;
     e->block_pending = false;   /* the host abandoned the read */
+    e->wr_state = SD_EMU_WR_NONE;   /* ... or the write */
     txq_reset(e);
     /* acmd_pending deliberately survives. rosco's raw_sd_acommand() calls
      * raw_sd_command(55) then raw_sd_command(41), and each of those asserts CS
@@ -411,6 +464,35 @@ void sd_emu_cs_deassert(sd_emu_t *e) {
 }
 
 void sd_emu_rx_byte(sd_emu_t *e, uint8_t b) {
+    /*
+     * A block being written: these bytes are data, not commands.
+     */
+    switch (e->wr_state) {
+    case SD_EMU_WR_TOKEN:
+        if (b == SD_TOKEN_BLOCK_START) {
+            e->wr_state = SD_EMU_WR_DATA;
+            e->wr_count = 0;
+            return;
+        }
+        if ((b & 0xC0) != 0x40) {
+            return;          /* 0xFF/0x00 filler while the host reads R1 */
+        }
+        e->wr_state = SD_EMU_WR_NONE;   /* the host gave up: a new command */
+        break;
+    case SD_EMU_WR_DATA:
+        if (e->wr_count < 512) {
+            block_buf[e->wr_count] = b;
+        }
+        if (++e->wr_count == 514) {      /* + 2 CRC bytes, not checked */
+            e->wr_state = SD_EMU_WR_PENDING;
+        }
+        return;
+    case SD_EMU_WR_PENDING:
+        return;              /* the host is polling for the data response */
+    default:
+        break;
+    }
+
     /*
      * Ignore the receive line entirely while a response is still going out.
      *

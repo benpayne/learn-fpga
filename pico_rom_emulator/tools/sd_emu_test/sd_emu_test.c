@@ -264,6 +264,39 @@ static uint32_t csd_decode_size_v2(const uint8_t csd[16]) {
     return (c_size + 1u) << 10;
 }
 
+/* ------------------------------------------ Beavix sd.c's block write */
+
+static bool writer_fails = false;
+
+static bool image_write_block(uint32_t block, const uint8_t *src, void *ctx) {
+    (void)ctx;
+    if (writer_fails || block >= IMAGE_BLOCKS) return false;
+    memcpy(image + (size_t)block * 512u, src, 512u);
+    return true;
+}
+
+/* Beavix's sd_write_one(): CMD24, token, data, CRC, then poll past 0xFF for
+ * the data response and wait for not-busy. Returns the data response, 0xFF
+ * if none came, or 0x100 | R1 if the command was refused. If abort_after is
+ * set, chip select drops after that many data bytes. */
+static unsigned beavix_write_block(uint32_t block, const uint8_t *data,
+                                   int abort_after) {
+    uint8_t r1 = raw_sd_command(24, block);
+    if (r1 != 0) { deassert_cs(); return 0x100u | r1; }
+    spi_send_byte(0xFE);
+    for (int i = 0; i < 512; i++) {
+        if (abort_after >= 0 && i == abort_after) { deassert_cs(); return 0xFF; }
+        spi_send_byte(data[i]);
+    }
+    spi_send_byte(0xFF);
+    spi_send_byte(0xFF);
+    uint8_t resp = 0xFF;
+    for (int i = 0; i < 2000 && resp == 0xFF; i++) resp = spi_recv_byte();
+    for (int i = 0; i < 2000 && spi_recv_byte() != 0xFF; i++) { }
+    deassert_cs();
+    return resp;
+}
+
 /* ----------------------------------------------------------------- harness */
 
 static int failures = 0;
@@ -522,6 +555,56 @@ int main(void) {
         uint8_t tok = sd_emu_tx_pop(&t);
         check(r1 == SD_R1_IDLE && tok == SD_TOKEN_BLOCK_START,
               "the last block the CSD advertises is actually readable");
+    }
+
+    /* ---- writes (CMD24, Beavix) ---- */
+    printf("\nblock writes (CMD24)\n");
+    {
+        uint8_t data[512], back[512];
+        /* Every byte looks like a command start (01xxxxxx) and odd: the
+         * framing must stay off while a block arrives. */
+        for (int i = 0; i < 512; i++) data[i] = (uint8_t)(0x41 + (i % 0x3E) * 1) | 1u;
+
+        reset_emulator();                 /* no writer: read only */
+        check(bbsd_initialize(), "init");
+        check(beavix_write_block(5, data, -1) == 0x1FF,
+              "read-only card: CMD24 gets no R1");
+
+        reset_emulator();
+        sd_emu_set_writer(&emu, image_write_block, NULL);
+        check(bbsd_initialize(), "init with a writer");
+        check(beavix_write_block(5, data, -1) == SD_DATA_ACCEPTED,
+              "write is accepted (0x05)");
+        check(memcmp(image + 5 * 512, data, 512) == 0,
+              "the image holds exactly the data written");
+        check(bbsd_read_block(5, back) && memcmp(back, data, 512) == 0,
+              "reading the block back returns it");
+        check(emu.stat_blocks_written == 1 && emu.stat_unknown_cmds == 0,
+              "one block written, no spurious commands from the data");
+
+        uint8_t before[512];
+        memcpy(before, image + 6 * 512, 512);
+        for (int i = 0; i < 512; i++) data[i] ^= 0x5A;
+        check(beavix_write_block(6, data, 100) == 0xFF,
+              "chip select dropped mid-block: no data response");
+        check(memcmp(image + 6 * 512, before, 512) == 0,
+              "... and nothing was written");
+        check(bbsd_read_block(7, back) &&
+              memcmp(back, image + 7 * 512, 512) == 0,
+              "the next read works");
+
+        writer_fails = true;
+        check(beavix_write_block(6, data, -1) == SD_DATA_WRITE_ERROR,
+              "a failed backing-store write answers 0x0D");
+        writer_fails = false;
+
+        check(beavix_write_block(IMAGE_BLOCKS, data, -1) ==
+              (0x100u | SD_R1_ADDRESS_ERROR),
+              "a block past the end is refused with an address error");
+
+        check(beavix_write_block(6, data, -1) == SD_DATA_ACCEPTED &&
+              memcmp(image + 6 * 512, data, 512) == 0,
+              "writes work again afterwards");
     }
 
     printf("\n%d checks, %d failures\n", checks, failures);

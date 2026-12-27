@@ -37,6 +37,12 @@ uint32_t sd_image_num_blocks(void);
 /* sd_emu_read_block_fn. ctx is unused. */
 bool sd_image_read_block(uint32_t block, uint8_t *dst, void *ctx);
 
+/* Write one 512-byte block of the served image (rosco's CMD24). Core1 only.
+ * Fails while core0 holds the lease. Afterwards the root listing is rebuilt
+ * once the bus has been quiet, and core0's FatFs view of the image is
+ * remounted before its next use, since rosco may have changed the FAT. */
+bool sd_image_write_block(uint32_t block, const uint8_t *src, void *ctx);
+
 /*
  * Ask for the staged image at SD_IMAGE_NEW_PATH to replace the live one.
  *
@@ -123,6 +129,8 @@ typedef struct {
     uint32_t seeks;
     uint32_t read_errors;
     uint32_t swaps;
+    uint32_t blocks_written;
+    uint32_t write_errors;
 } sd_image_stats_t;
 
 void sd_image_get_stats(sd_image_stats_t *out);

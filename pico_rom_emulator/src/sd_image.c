@@ -71,6 +71,12 @@ static volatile bool listing_refresh_pending = false;
 static volatile bool listing_building = false;
 static uint32_t bus_idle_since_ms = 0;
 
+/* rosco has written to the image: rebuild the listing once the bus is quiet
+ * (core1), and remount core0's FatFs volume before it next uses it. */
+static volatile bool host_wrote = false;
+static volatile bool img_fs_stale = false;
+static uint32_t host_quiet_since_ms = 0;
+
 static sd_image_stats_t stats;
 
 /* Cached root-directory listing of the served image. */
@@ -256,6 +262,28 @@ bool sd_image_read_block(uint32_t block, uint8_t *dst, void *ctx) {
     return true;
 }
 
+bool sd_image_write_block(uint32_t block, const uint8_t *src, void *ctx) {
+    (void)ctx;
+
+    if (!img_open || block >= img_blocks || lease_granted) {
+        stats.write_errors++;
+        return false;
+    }
+    if (!img_disk_write(block, src, 1)) {
+        stats.write_errors++;
+        invalidate();
+        return false;
+    }
+    if (block == cache_block) {
+        memcpy(cache_buf, src, 512);
+    }
+    stats.blocks_written++;
+    host_quiet_since_ms = to_ms_since_boot(get_absolute_time());
+    img_fs_stale = true;
+    host_wrote = true;
+    return true;
+}
+
 /* ----------------------------------------------------------- card lease */
 
 bool sd_image_lease_acquire(uint32_t timeout_ms) {
@@ -264,9 +292,20 @@ bool sd_image_lease_acquire(uint32_t timeout_ms) {
     while (!lease_granted) {
         if (time_reached(deadline)) {
             lease_requested = false;
+            /* core1 may have granted it between the test above and the line
+             * before: then it is ours, and must be released, not dropped. */
+            if (lease_granted) {
+                break;
+            }
             return false;
         }
         tight_loop_contents();
+    }
+    /* rosco may have changed the image's FAT and directories since core0's
+     * FatFs last looked: its cached window and free-cluster hints are stale. */
+    if (img_fs_stale && img_open) {
+        img_fs_stale = false;
+        f_mount(&img_fs, IMG_DISK_PATH, 1);
     }
     return true;
 }
@@ -320,6 +359,19 @@ bool sd_image_service(bool bus_busy) {
     }
     if (lease_granted) {
         return false;        /* core0 has the card; touch nothing */
+    }
+
+    /* After rosco writes, re-list once it has been quiet for a while, so a
+     * burst of block writes costs one rebuild. */
+    if (host_wrote) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if (bus_busy) {
+            host_quiet_since_ms = now;
+        } else if ((now - host_quiet_since_ms) >= SWAP_IDLE_REQUIRED_MS) {
+            host_wrote = false;
+            sd_image_refresh_listing();
+            return true;
+        }
     }
 
     /* Cheapest pending job first: re-reading the directory needs no remount. */

@@ -34,6 +34,7 @@ add_executable(pico_rom_emulator
     src/sd_image.c
     src/fatdir.c
     src/img_disk.c
+    src/snapshot.c
     src/rosco_reset.c
 )
 

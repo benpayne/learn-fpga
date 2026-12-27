@@ -143,7 +143,14 @@ img_disk_status_t img_disk_attach(const char *path) {
     return IMG_DISK_OK;
 }
 
+/* Bumped by every write and every attach/detach, so a long reader (a
+ * snapshot copy) can tell whether the image changed underneath it. */
+static volatile uint32_t generation = 0;
+
+uint32_t img_disk_generation(void) { return generation; }
+
 void img_disk_detach(void) {
+    generation++;
     attached = false;
     first_sector = 0;
     block_count = 0;
@@ -164,5 +171,6 @@ bool img_disk_write(uint32_t block, const uint8_t *src, uint32_t count) {
     if (!attached || block + count > block_count) {
         return false;
     }
+    generation++;
     return disk_write(0, src, (LBA_t)(first_sector + block), count) == RES_OK;
 }

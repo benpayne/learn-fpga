@@ -26,6 +26,16 @@
  * Must fill 512 bytes. Return false for a read error (we then fail the
  * command rather than serve stale data). */
 typedef bool (*sd_emu_read_block_fn)(uint32_t block, uint8_t *dst, void *ctx);
+typedef bool (*sd_emu_write_block_fn)(uint32_t block, const uint8_t *src,
+                                      void *ctx);
+
+/* Where a CMD24 (WRITE_BLOCK) is: see sd_emu_rx_byte() and sd_emu_service(). */
+typedef enum {
+    SD_EMU_WR_NONE = 0,
+    SD_EMU_WR_TOKEN,     /* R1 sent; waiting for the 0xFE start token        */
+    SD_EMU_WR_DATA,      /* collecting 512 data bytes + 2 CRC bytes           */
+    SD_EMU_WR_PENDING,   /* block complete; sd_emu_service() writes it        */
+} sd_emu_wr_state_t;
 
 /* Response bytes queued for the host. The largest single response is a data
  * block: token + 512 + 2 CRC = 515. Rounded up, with room for an R1 or two
@@ -37,6 +47,8 @@ typedef struct {
     sd_emu_read_block_fn read_block;
     void               *read_ctx;
     uint32_t            num_blocks;    /* capacity of the image, in 512B blocks */
+    sd_emu_write_block_fn write_block; /* NULL: read only, CMD24 unanswered */
+    void               *write_ctx;
 
     /* --- card state --- */
     bool     idle;          /* true until ACMD41 completes, mirrors R1 bit 0 */
@@ -61,6 +73,21 @@ typedef struct {
     bool     block_pending;
     uint32_t pending_block;
 
+    /*
+     * Block write (CMD24). The data arrives on MOSI, so command framing is off
+     * until the block is complete: file data is full of 01xxxxxx bytes.
+     *
+     * The data response is NOT sent straight after the CRC as a real card
+     * does. The write to the backing store takes milliseconds, so MISO stays
+     * at 0xFF (idle) until it has finished and only then carries the data
+     * response (0x05 accepted, 0x0D write error), followed by 0xFF (not busy).
+     * A host must therefore poll for the data response, skipping 0xFF; Beavix
+     * does. That is harmless with a real card, whose first byte is the answer.
+     */
+    sd_emu_wr_state_t wr_state;
+    uint32_t wr_block;
+    uint16_t wr_count;      /* bytes of the data packet received so far */
+
     /* --- command framing --- */
     uint8_t  cmd[6];
     uint8_t  cmd_len;       /* 0 = not currently collecting a command */
@@ -74,6 +101,8 @@ typedef struct {
     uint32_t stat_commands;
     uint32_t stat_blocks_read;
     uint32_t stat_read_errors;
+    uint32_t stat_blocks_written;
+    uint32_t stat_write_errors;
     uint32_t stat_unknown_cmds;
     uint32_t stat_bad_endbit;      /* frames rejected: end bit not set */
     uint32_t stat_byte_addressed;  /* CMD17 args that look like byte offsets */
@@ -112,6 +141,9 @@ void sd_emu_init(sd_emu_t *e, sd_emu_read_block_fn read_block, void *ctx,
 
 /* Zero the diagnostic counters and logs without disturbing card state. Used
  * before resetting the host so a capture covers exactly one boot. */
+/* Accept writes (CMD24) through fn. Without it the card stays read only. */
+void sd_emu_set_writer(sd_emu_t *e, sd_emu_write_block_fn fn, void *ctx);
+
 void sd_emu_reset_stats(sd_emu_t *e);
 
 /* Chip select went low: a transaction is starting. Card state (idle/ready)
@@ -146,6 +178,9 @@ bool sd_emu_tx_pending(const sd_emu_t *e);
 #define SD_R1_READY            0x00
 #define SD_R1_IDLE             0x01
 #define SD_R1_ILLEGAL_COMMAND  0x04
+#define SD_R1_ADDRESS_ERROR    0x20
+#define SD_DATA_ACCEPTED       0x05   /* data response: xxx0 010 1 */
+#define SD_DATA_WRITE_ERROR    0x0D   /* data response: xxx0 110 1 */
 #define SD_TOKEN_BLOCK_START   0xFE
 #define SD_IDLE_BYTE           0xFF
 

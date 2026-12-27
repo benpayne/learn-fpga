@@ -61,4 +61,7 @@ const char *img_disk_strerror(img_disk_status_t st);
 bool img_disk_read(uint32_t block, uint8_t *dst, uint32_t count);
 bool img_disk_write(uint32_t block, const uint8_t *src, uint32_t count);
 
+/* Changes whenever the image is written, attached or detached. */
+uint32_t img_disk_generation(void);
+
 #endif /* IMG_DISK_H */

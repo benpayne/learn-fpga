@@ -45,6 +45,7 @@
 #include "web_server.h"
 #include "serial_bridge.h"
 #include "rosco_reset.h"
+#include "snapshot.h"
 
 static sd_emu_t   emu;
 static sd_slave_t slave;
@@ -442,6 +443,7 @@ static void core1_entry(void) {
     }
 
     sd_emu_init(&emu, sd_image_read_block, NULL, sd_image_num_blocks());
+    sd_emu_set_writer(&emu, sd_image_write_block, NULL);
 
     if (!sd_slave_init(&slave, pio0, &emu)) {
         printf("[CORE1] no PIO state machine available - cannot continue\n");
@@ -620,6 +622,7 @@ int main(void) {
         }
 
         web_server_poll();
+        snapshot_poll();
         serial_bridge_poll();
         sleep_ms(1);
     }

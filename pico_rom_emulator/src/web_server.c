@@ -10,6 +10,7 @@
 #include "web_server.h"
 #include "sd_storage.h"
 #include "sd_image.h"
+#include "snapshot.h"
 #include "img_disk.h"
 #include "ff.h"   /* f_unlink for DELETE /image/files/ */
 
@@ -168,6 +169,9 @@ static void   parse_content_length(http_conn_t *conn);
 static void   parse_multipart_boundary(http_conn_t *conn);
 
 static void   handle_request(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_get_snapshots(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_post_snapshot(struct tcp_pcb *tpcb, http_conn_t *conn);
+static void   handle_delete_snapshot(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn);
 static void   handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn);
@@ -755,6 +759,8 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             handle_get_serial(tpcb, conn);
         } else if (strcmp(conn->path, "/image/files") == 0) {
             handle_get_image_files(tpcb, conn);
+        } else if (strcmp(conn->path, "/image/snapshots") == 0) {
+            handle_get_snapshots(tpcb, conn);
         } else if (strcmp(conn->path, "/files") == 0) {
             handle_get_files(tpcb, conn);
         } else if (strcmp(conn->path, "/config") == 0) {
@@ -800,6 +806,8 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
             handle_post_serial(tpcb, conn);
         } else if (strcmp(conn->path, "/config") == 0) {
             handle_post_config(tpcb, conn);
+        } else if (strncmp(conn->path, "/image/snapshots/", 17) == 0) {
+            handle_post_snapshot(tpcb, conn);
         } else if (strcmp(conn->path, "/upload/fw") == 0 ||
                    strcmp(conn->path, "/upload/file") == 0 ||
                    strcmp(conn->path, "/image/upload") == 0) {
@@ -813,6 +821,8 @@ static void handle_request(struct tcp_pcb *tpcb, http_conn_t *conn) {
     } else if (strcmp(conn->method, "DELETE") == 0) {
         if (strncmp(conn->path, "/image/files/", 13) == 0) {
             handle_delete_image_file(tpcb, conn);
+        } else if (strncmp(conn->path, "/image/snapshots/", 17) == 0) {
+            handle_delete_snapshot(tpcb, conn);
         } else if (strncmp(conn->path, "/files/", 7) == 0) {
             handle_delete_file(tpcb, conn);
         } else {
@@ -894,6 +904,7 @@ static const char INDEX_HTML[] =
     "card('Capacity',fmt(j.image_kb*1024))+"
     "card('Blocks',j.image_blocks)+"
     "card('Blocks served',j.blocks_served)+"
+    "card('Blocks written',j.blocks_written)+"
     "card('Emulator',j.emulator_running?'running':'stopped')+"
     "card('SD card',j.sd_present?'mounted':'absent')+"
     "card('Uptime',j.uptime_s+' s');"
@@ -1018,6 +1029,76 @@ static void handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
 }
 
 // ---------------------------------------------------------------------------
+// Image snapshots (snapshot.c)
+//
+//   GET    /image/snapshots                 job progress, last result, list
+//   POST   /image/snapshots/<name>          save the served image as <name>
+//   POST   /image/snapshots/<name>/restore  put <name> back as the image
+//   DELETE /image/snapshots/<name>          remove a snapshot
+//
+// Save and restore start a background job and answer at once; poll the GET.
+// ---------------------------------------------------------------------------
+
+static void handle_get_snapshots(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    static char json[2048];
+    snapshot_status_json(json, sizeof(json));
+    send_json(tpcb, conn, "200 OK", json);
+}
+
+static void snapshot_reply(struct tcp_pcb *tpcb, http_conn_t *conn, bool ok,
+                           const char *what, const char *name,
+                           const char *err) {
+    char json[192];
+    if (ok) {
+        snprintf(json, sizeof(json), "{\"ok\":true,\"%s\":\"%s\"}",
+                 what, name);
+        send_json(tpcb, conn, "200 OK", json);
+    } else {
+        char esc[128];
+        json_escape_into(esc, sizeof(esc), err);
+        snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", esc);
+        send_json(tpcb, conn, "409 Conflict", json);
+    }
+}
+
+static void handle_post_snapshot(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    char name[SNAPSHOT_NAME_MAX + 16];
+    snprintf(name, sizeof(name), "%s", conn->path + 17);
+    bool restore = false;
+    char *slash = strchr(name, '/');
+    if (slash) {
+        if (strcmp(slash, "/restore") != 0) {
+            handle_not_found(tpcb, conn);
+            return;
+        }
+        *slash = '\0';
+        restore = true;
+    }
+    if (!snapshot_name_valid(name)) {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"invalid name (letters, digits, "
+                  "- and _, up to 24)\"}");
+        return;
+    }
+    char err[96] = "";
+    bool ok = restore ? snapshot_start_restore(name, err, sizeof(err))
+                      : snapshot_start_save(name, err, sizeof(err));
+    snapshot_reply(tpcb, conn, ok, restore ? "restoring" : "saving", name, err);
+}
+
+static void handle_delete_snapshot(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    const char *name = conn->path + 17;
+    if (!snapshot_name_valid(name)) {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"invalid name\"}");
+        return;
+    }
+    char err[96] = "";
+    bool ok = snapshot_delete(name, err, sizeof(err));
+    snapshot_reply(tpcb, conn, ok, "deleted", name, err);
+}
+
+// ---------------------------------------------------------------------------
 // DELETE /image/files/<name> - remove a file from inside the disk image
 //
 // Same discipline as the upload path: borrow the card from core1, act, hand it
@@ -1134,6 +1215,7 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              "\"image_blocks\":%lu,"
              "\"image_kb\":%lu,"
              "\"blocks_served\":%lu,"
+             "\"blocks_written\":%lu,\"write_errors\":%lu,"
              "\"swap_pending\":%s,"
              "\"uptime_s\":%lu,"
              "\"wd_reboots\":%lu,\"wd_stalled_core\":%lu,"
@@ -1154,6 +1236,8 @@ static void handle_get_status(struct tcp_pcb *tpcb, http_conn_t *conn) {
              (unsigned long)blocks,
              (unsigned long)(blocks / 2u),
              (unsigned long)st.blocks_served,
+             (unsigned long)st.blocks_written,
+             (unsigned long)st.write_errors,
              sd_image_swap_pending() ? "true" : "false",
              (unsigned long)uptime_s,
              (unsigned long)rosco_wd_reboots(),
