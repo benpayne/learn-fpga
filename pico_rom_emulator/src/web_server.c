@@ -128,6 +128,7 @@ typedef struct {
     bool         upload_to_image;   // true: /image/upload — target is the disk image (drive 1)
     bool         holds_card_lease;  // this connection borrowed the card from core1
     bool         upload_filename_resolved; // filename/target path resolved
+    char         image_dir[16];     // ?dir= folder in the image ("" = root)
 
     // Body accumulation (for small JSON bodies like /reset)
     char         body_buf[256];
@@ -196,6 +197,7 @@ static void   handle_post_config(struct tcp_pcb *tpcb, http_conn_t *conn);
 
 // JSON helpers
 static void   json_escape_into(char *dst, uint32_t dst_cap, const char *src);
+static int    image_dir_param(http_conn_t *conn);
 static void   json_escape_bytes_into(char *dst, uint32_t dst_cap,
                                       const uint8_t *src, uint32_t src_len);
 static bool   json_extract_string(const char *json, const char *key,
@@ -970,7 +972,70 @@ static void handle_get_root(struct tcp_pcb *tpcb, http_conn_t *conn) {
 // so this handler must never call fatdir_* itself.
 // ---------------------------------------------------------------------------
 
+/* GET /image/files?dir=NAME - one folder of the image. The cached listing
+ * covers only the root, so this reads the folder through FatFs, with the
+ * card borrowed from core1 as for uploads. */
+static void handle_get_image_dir(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    static char json[6144];
+    char esc[96];
+    int len, n = 0;
+
+    if (!sd_image_lease_acquire(5000)) {
+        send_json(tpcb, conn, "503 Service Unavailable",
+                  "{\"ok\":false,\"error\":\"card busy; is rosco mid-read?\"}");
+        return;
+    }
+    char path[32];
+    snprintf(path, sizeof(path), "%s/%s", IMG_DISK_PATH, conn->image_dir);
+    DIR dir;
+    FILINFO fi;
+    FRESULT fr = f_opendir(&dir, path);
+    json_escape_into(esc, sizeof(esc), conn->image_dir);
+    len = snprintf(json, sizeof(json), "{\"image\":\"%s\",\"dir\":\"%s\",",
+                   SD_IMAGE_PATH, esc);
+    if (fr != FR_OK) {
+        sd_image_lease_release();
+        snprintf(json + len, sizeof(json) - len,
+                 "\"ok\":false,\"error\":\"%s\",\"fr\":%d}",
+                 fr == FR_NO_PATH ? "no such folder in the image"
+                                  : "f_opendir failed", (int)fr);
+        send_json(tpcb, conn, fr == FR_NO_PATH ? "404 Not Found"
+                                               : "500 Internal Server Error",
+                  json);
+        return;
+    }
+    len += snprintf(json + len, sizeof(json) - len, "\"ok\":true,\"files\":[");
+    bool truncated = false;
+    while (f_readdir(&dir, &fi) == FR_OK && fi.fname[0]) {
+        if (len > (int)sizeof(json) - 160) {
+            truncated = true;
+            break;
+        }
+        json_escape_into(esc, sizeof(esc), fi.fname);
+        len += snprintf(json + len, sizeof(json) - len,
+                        "%s{\"name\":\"%s\",\"size\":%lu,\"dir\":%s}",
+                        n++ ? "," : "", esc, (unsigned long)fi.fsize,
+                        (fi.fattrib & AM_DIR) ? "true" : "false");
+    }
+    f_closedir(&dir);
+    sd_image_lease_release();
+    snprintf(json + len, sizeof(json) - len,
+             "],\"count\":%d,\"truncated\":%s}", n,
+             truncated ? "true" : "false");
+    send_json(tpcb, conn, "200 OK", json);
+}
+
 static void handle_get_image_files(struct tcp_pcb *tpcb, http_conn_t *conn) {
+    int d = image_dir_param(conn);
+    if (d < 0) {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"invalid dir\"}");
+        return;
+    }
+    if (d > 0) {
+        handle_get_image_dir(tpcb, conn);
+        return;
+    }
     /* Core1 may be rebuilding the listing right now — the UI asks for it the
      * instant an upload returns. Wait for the rebuild rather than serving a
      * half-built directory. */
@@ -1118,6 +1183,11 @@ static void handle_delete_image_file(struct tcp_pcb *tpcb, http_conn_t *conn) {
                   "{\"ok\":false,\"error\":\"invalid filename\"}");
         return;
     }
+    if (image_dir_param(conn) < 0) {
+        send_json(tpcb, conn, "400 Bad Request",
+                  "{\"ok\":false,\"error\":\"invalid dir\"}");
+        return;
+    }
 
     if (!sd_image_lease_acquire(5000)) {
         send_json(tpcb, conn, "503 Service Unavailable",
@@ -1126,7 +1196,11 @@ static void handle_delete_image_file(struct tcp_pcb *tpcb, http_conn_t *conn) {
     }
 
     char path[128];
-    snprintf(path, sizeof(path), "%s/%s", IMG_DISK_PATH, name);
+    if (conn->image_dir[0])
+        snprintf(path, sizeof(path), "%s/%s/%s", IMG_DISK_PATH,
+                 conn->image_dir, name);
+    else
+        snprintf(path, sizeof(path), "%s/%s", IMG_DISK_PATH, name);
     FRESULT fr = f_unlink(path);
 
     sd_image_lease_release();
@@ -1418,8 +1492,33 @@ static void upload_process_data(struct tcp_pcb *tpcb, http_conn_t *conn,
                             }
                             conn->holds_card_lease = true;
                         }
-                        snprintf(conn->upload_path, sizeof(conn->upload_path),
-                                 "%s/%s", IMG_DISK_PATH, filename);
+                        /* ?dir=NAME: into that folder of the image, made
+                         * if it is not there yet. */
+                        int d = image_dir_param(conn);
+                        if (d < 0) {
+                            printf("[HTTP] invalid ?dir= for an image upload\n");
+                            conn->upload_path[0] = '\0';
+                            goto upload_target_done;
+                        }
+                        if (d > 0) {
+                            char dir[32];
+                            snprintf(dir, sizeof(dir), "%s/%s", IMG_DISK_PATH,
+                                     conn->image_dir);
+                            FRESULT fr = f_mkdir(dir);
+                            if (fr != FR_OK && fr != FR_EXIST) {
+                                printf("[HTTP] mkdir %s failed: %d\n", dir,
+                                       (int)fr);
+                                conn->upload_path[0] = '\0';
+                                goto upload_target_done;
+                            }
+                            snprintf(conn->upload_path,
+                                     sizeof(conn->upload_path), "%s/%s/%s",
+                                     IMG_DISK_PATH, conn->image_dir, filename);
+                        } else {
+                            snprintf(conn->upload_path,
+                                     sizeof(conn->upload_path), "%s/%s",
+                                     IMG_DISK_PATH, filename);
+                        }
                         sd_write_file_start(conn->upload_path);
                         conn->upload_filename_resolved = true;
                         printf("[HTTP] Uploading into the image: %s\n",
@@ -1543,6 +1642,40 @@ static void handle_not_found(struct tcp_pcb *tpcb, http_conn_t *conn) {
 
 // Escape a null-terminated string into a JSON string value (no surrounding
 // quotes). Handles the minimum required set: ", \, and control chars.
+/* Read ?dir=NAME from the request line into conn->image_dir: a single
+ * folder of the disk image, one to 8 letters, digits, '_' or '-' (an 8.3
+ * name, so the rosco side sees the same name). Returns 1 if given, 0 if
+ * not, -1 if it is not a valid name. */
+static int image_dir_param(http_conn_t *conn) {
+    conn->image_dir[0] = '\0';
+    const char *eol = strchr(conn->headers, '\r');
+    const char *q = strchr(conn->headers, '?');
+    if (!q || (eol && q > eol))
+        return 0;
+    const char *p = q;
+    while ((p = strstr(p, "dir=")) != NULL && (!eol || p < eol)) {
+        if (p[-1] == '?' || p[-1] == '&')
+            break;
+        p += 4;
+    }
+    if (!p || (eol && p >= eol))
+        return 0;
+    p += 4;
+    int i = 0;
+    while (*p && *p != ' ' && *p != '&' && *p != '\r') {
+        char c = *p++;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok || i >= 8) {
+            conn->image_dir[0] = '\0';
+            return -1;
+        }
+        conn->image_dir[i++] = c;
+    }
+    conn->image_dir[i] = '\0';
+    return i ? 1 : 0;
+}
+
 static void json_escape_into(char *dst, uint32_t dst_cap, const char *src) {
     uint32_t i = 0;
     if (dst_cap == 0) return;
